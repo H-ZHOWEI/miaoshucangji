@@ -1,0 +1,20 @@
+{
+  "name": "喵数仓记",
+  "description": "Windows 仓库库存管理工具：物品登记、出入库、凭证图片、操作流水与低库存提醒。",
+  "version": "",
+  "platforms": [
+    "pc"
+  ],
+  "category": "效率工具",
+  "icon": "📦",
+  "color": "#00A985",
+  "tags": [
+    "库存",
+    "出入库",
+    "凭证"
+  ],
+  "homepage": "https://github.com/H-ZHOWEI/miaoshucangji",
+  "fallback": {
+    "pc": "dist/喵数仓记.exe"
+  }
+}
