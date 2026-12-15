@@ -1,9 +1,9 @@
 {
-  "version": "1.1.2",
-  "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaoshucangji/refs/heads/main/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe",
-  "notes": "恢复统一低库存规则：数量小于 2 才提示补货；移除单独补货阈值；修复线上更新清单缺失时的错误提示；改用可用的 GitHub 直链检查与下载更新。",
-  "sha256": "D99E663ED4D4EAA2289E2B74A76CF04DF23C98EE374B25ECAAF1F85177245D29",
-  "size": 30127474,
+  "version": "1.1.3",
+  "download_url": "https://api.github.com/repos/H-ZHOWEI/miaoshucangji/contents/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe?ref=main",
+  "notes": "恢复统一低库存规则：数量小于 2 才提示补货；移除单独补货阈值；修复更新检查失败提示；改用 GitHub 内容接口获取最新清单和程序，避免旧缓存导致误报。",
+  "sha256": "6446791CF2AF3E03DEAD02381F435D374C867BB6BCF923830C32FDD6784A39A1",
+  "size": 30126678,
   "pub_date": "2026-12-15",
   "mandatory": false
 }

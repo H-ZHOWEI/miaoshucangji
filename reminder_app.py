@@ -1,3 +1,4 @@
+import base64
 import csv
 import hashlib
 import json
@@ -22,11 +23,12 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
 UPDATE_MANIFEST_URLS = [
+    f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/version.json?ref={GITHUB_BRANCH}",
     f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/refs/heads/{GITHUB_BRANCH}/version.json",
     f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/refs/heads/{GITHUB_BRANCH}/version.json",
 ]
@@ -2731,6 +2733,9 @@ class InventoryApp:
         if not data.lstrip().startswith(b"{"):
             raise ValueError("更新清单格式不正确")
         info = json.loads(data.decode("utf-8"))
+        # GitHub 内容接口返回 Base64，解码后再读取真正的更新清单。
+        if info.get("encoding") == "base64" and "content" in info:
+            info = json.loads(base64.b64decode(info["content"]).decode("utf-8"))
         for key in ("version", "download_url", "sha256", "size"):
             if key not in info:
                 raise ValueError(f"更新清单缺少 {key}")
