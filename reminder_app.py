@@ -22,13 +22,13 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
 UPDATE_MANIFEST_URLS = [
-    f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_BRANCH}/version.json",
-    f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/{GITHUB_BRANCH}/version.json",
+    f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/refs/heads/{GITHUB_BRANCH}/version.json",
+    f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/refs/heads/{GITHUB_BRANCH}/version.json",
 ]
 INVENTORY_FIELDS = [
     "id", "code", "name", "spec", "quantity", "company", "last_updated",
@@ -2819,7 +2819,7 @@ class InventoryApp:
             url,
             f"https://ghproxy.net/{url}",
             f"https://gh-proxy.com/{url}",
-            f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/{GITHUB_BRANCH}/dist/{quote(unquote(os.path.basename(urlparse(url).path)))}",
+            f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/refs/heads/{GITHUB_BRANCH}/dist/{quote(unquote(os.path.basename(urlparse(url).path)))}",
         ]
 
     def _http_get(self, url, headers=None, timeout=20):
