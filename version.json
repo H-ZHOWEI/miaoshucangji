@@ -1,9 +1,9 @@
 {
-  "version": "1.1.6",
+  "version": "1.1.7",
   "download_url": "https://api.github.com/repos/H-ZHOWEI/miaoshucangji/contents/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe?ref=main",
-  "notes": "修复底部状态栏文字过长把右侧按钮挤出窗口的问题：状态栏只显示简短状态、长路径自动截断、按钮优先布局始终可见。",
-  "sha256": "91B8D2E6E03974FB7F2CBB0F6DCC9AA9B03FD804DC878953755850BD21C15FCF",
-  "size": 30128239,
+  "notes": "点击“低库存物品”卡片打开“需补货物品清单”，只显示需补货物品，支持按公司筛选、关键词搜索和复制购买链接。",
+  "sha256": "BA1AF7A8702E18FE2942C15DAD5A4107AC854FDBF205F4BE2B1C7709163DCB5B",
+  "size": 30130324,
   "pub_date": "2026-12-15",
   "mandatory": false
 }

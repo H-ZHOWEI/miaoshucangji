@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -603,16 +603,16 @@ class InventoryApp:
             fg="#6c757d"
         ).pack(anchor="w", padx=(20, 0))
 
-        # 低库存物品（圆角卡片）
-        stat3 = tk.Frame(stats_frame, bg="white", relief=tk.RAISED, bd=1)
+        # 低库存物品（圆角卡片，点击可查看需补货清单）
+        stat3 = tk.Frame(stats_frame, bg="white", relief=tk.RAISED, bd=1, cursor="hand2")
         stat3.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), ipadx=15, ipady=10)
 
-        canvas3 = tk.Canvas(stat3, width=60, height=60, bg="white", highlightthickness=0)
+        canvas3 = tk.Canvas(stat3, width=60, height=60, bg="white", highlightthickness=0, cursor="hand2")
         canvas3.pack(side=tk.LEFT, padx=(10, 0))
         canvas3.create_oval(5, 5, 55, 55, fill="#f6c23e", outline="#f6c23e")
         canvas3.create_text(53, 30, text="⚠️", font=("Arial", 24), fill="white")
 
-        text_frame3 = tk.Frame(stat3, bg="white")
+        text_frame3 = tk.Frame(stat3, bg="white", cursor="hand2")
         text_frame3.pack(side=tk.LEFT, padx=10, pady=10)
 
         low_stock = sum(1 for item in self.inventory if self.item_status(item) == "需补货")
@@ -621,17 +621,24 @@ class InventoryApp:
             text=str(low_stock),
             font=self.stat_font,
             bg="white",
-            fg="#f6c23e"
+            fg="#f6c23e",
+            cursor="hand2"
         )
         self.low_stock_items.pack(anchor="w", padx=(20, 0))
 
-        tk.Label(
+        low_stock_label = tk.Label(
             text_frame3,
-            text="低库存物品",
+            text="低库存物品 · 点击查看",
             font=self.stat_label_font,
             bg="white",
-            fg="#6c757d"
-        ).pack(anchor="w", padx=(20, 0))
+            fg="#6c757d",
+            cursor="hand2"
+        )
+        low_stock_label.pack(anchor="w", padx=(20, 0))
+
+        # 点击卡片及内部任意控件都打开需补货清单
+        for widget in (stat3, canvas3, text_frame3, self.low_stock_items, low_stock_label):
+            widget.bind("<Button-1>", lambda e: self.open_low_stock_dialog())
 
     def create_inventory_table(self):
         """创建库存表格"""
@@ -2107,6 +2114,124 @@ class InventoryApp:
         # 与原版一致：只统计"月度采购物品且数量小于 2"的明细。
         low_stock_items = [item for item in self.inventory if self.item_status(item) == "需补货"]
         self.low_stock_items.config(text=str(len(low_stock_items)))
+
+    def open_low_stock_dialog(self):
+        """打开需补货物品清单：仅显示状态为“需补货”的明细，支持按公司、关键词筛选。"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("需补货物品清单")
+        self.setup_dialog(dialog, 1080, 620, resizable=True)
+        dialog.configure(bg="#f0f2f5")
+
+        tk.Label(
+            dialog, text="需补货物品清单", font=self.title_font,
+            bg="#f6c23e", fg="white", padx=15, pady=10,
+        ).pack(fill=tk.X)
+
+        # 筛选区：公司下拉 + 关键词搜索
+        filter_frame = tk.Frame(dialog, bg="#f0f2f5")
+        filter_frame.pack(fill=tk.X, padx=12, pady=(10, 4))
+
+        tk.Label(filter_frame, text="公司：", font=self.label_font, bg="#f0f2f5").pack(side=tk.LEFT)
+        companies = sorted({str(i.get("company", "")).strip() for i in self.inventory
+                            if str(i.get("company", "")).strip()})
+        company_values = ["全部公司"] + companies
+        company_var = tk.StringVar(value="全部公司")
+        company_combo = ttk.Combobox(
+            filter_frame, textvariable=company_var, values=company_values,
+            state="readonly", font=self.entry_font, width=18,
+        )
+        company_combo.pack(side=tk.LEFT, padx=(0, 14))
+
+        tk.Label(filter_frame, text="搜索：", font=self.label_font, bg="#f0f2f5").pack(side=tk.LEFT)
+        keyword_var = tk.StringVar()
+        keyword_entry = tk.Entry(filter_frame, textvariable=keyword_var,
+                                 font=self.entry_font, width=26)
+        keyword_entry.pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            filter_frame, text="清除筛选", bg="#6c757d", fg="white",
+            font=self.button_font, bd=0, padx=10,
+            command=lambda: (company_var.set("全部公司"), keyword_var.set(""), refresh()),
+        ).pack(side=tk.LEFT)
+
+        result_var = tk.StringVar(value="")
+        tk.Label(filter_frame, textvariable=result_var, font=self.label_font,
+                 bg="#f0f2f5", fg="#6c757d").pack(side=tk.RIGHT)
+
+        # 表格
+        columns = ("code", "name", "spec", "company", "quantity", "unit",
+                   "location", "last_updated", "link")
+        tree_frame = tk.Frame(dialog)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(4, 6))
+        h_scroll = ttk.Scrollbar(tree_frame, orient="horizontal")
+        h_scroll.pack(side="bottom", fill="x")
+        v_scroll = ttk.Scrollbar(tree_frame, orient="vertical")
+        v_scroll.pack(side="right", fill="y")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings",
+                            xscrollcommand=h_scroll.set, yscrollcommand=v_scroll.set)
+        tree.pack(fill=tk.BOTH, expand=True)
+        h_scroll.config(command=tree.xview)
+        v_scroll.config(command=tree.yview)
+
+        headings = {
+            "code": "物品编码", "name": "物品名称", "spec": "规格", "company": "申请公司",
+            "quantity": "当前库存", "unit": "单位", "location": "库位",
+            "last_updated": "最近操作日期", "link": "购买链接",
+        }
+        widths = {
+            "code": 120, "name": 150, "spec": 130, "company": 120, "quantity": 90,
+            "unit": 55, "location": 110, "last_updated": 120, "link": 180,
+        }
+        for col in columns:
+            tree.heading(col, text=headings[col], anchor=tk.CENTER)
+            tree.column(col, width=widths[col], anchor=tk.CENTER, minwidth=50)
+
+        # 需补货明细集合（按当前规则：月度采购物品且数量小于 2）
+        low_items = [i for i in self.inventory if self.item_status(i) == "需补货"]
+
+        def refresh():
+            for row in tree.get_children():
+                tree.delete(row)
+            company = company_var.get()
+            keyword = keyword_var.get().strip().lower()
+            shown = 0
+            for item in low_items:
+                if company != "全部公司" and str(item.get("company", "")).strip() != company:
+                    continue
+                if keyword:
+                    haystack = " ".join(str(item.get(k, "")) for k in
+                                        ("code", "name", "spec", "company", "location", "purchase_link"))
+                    if keyword not in haystack.lower():
+                        continue
+                link = str(item.get("purchase_link", ""))
+                display_link = link if len(link) <= 24 else link[:24] + "..."
+                tree.insert("", tk.END, values=(
+                    item.get("code", "-"), item.get("name", "-"), item.get("spec", "-"),
+                    item.get("company", "-"), item["quantity"], item.get("unit", "件"),
+                    item.get("location", "-"), item.get("last_updated", "-"), display_link,
+                ), tags=(item["id"],))
+                shown += 1
+            total = len(low_items)
+            result_var.set(f"显示 {shown} / {total} 条需补货物品")
+
+        company_combo.bind("<<ComboboxSelected>>", lambda e: refresh())
+        keyword_var.trace_add("write", lambda *a: refresh())
+
+        btn_frame = tk.Frame(dialog, bg="#f0f2f5")
+        btn_frame.pack(fill=tk.X, padx=12, pady=(0, 10))
+        tk.Button(
+            btn_frame, text="复制选中物品购买链接", bg="#1cc88a", fg="white",
+            font=self.button_font, bd=0, padx=12, pady=5,
+            command=lambda: self.copy_purchase_link(tree),
+        ).pack(side=tk.LEFT, padx=5)
+        tk.Button(
+            btn_frame, text="关闭", bg="#6c757d", fg="white",
+            font=self.button_font, bd=0, padx=12, pady=5,
+            command=dialog.destroy,
+        ).pack(side=tk.RIGHT, padx=5)
+
+        tree.bind("<Double-1>", lambda e: self.copy_purchase_link(tree))
+        refresh()
 
     def show_item_details(self, event):
         """显示物品明细"""
