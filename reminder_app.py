@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.9"
+APP_VERSION = "1.2.0"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -225,6 +225,137 @@ class InventoryApp:
             group["status"] = "需补货" if any(self.item_status(i) == "需补货" for i in group["items"]) else "库存充足"
             group["spec_count"] = len({i.get("spec", "") for i in group["items"]})
             group["low_count"] = sum(1 for i in group["items"] if self.item_status(i) == "需补货")
+
+    def get_selected_group(self):
+        """返回主表格当前选中的物品分组；未选中或筛选后无匹配时返回 None。"""
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        values = self.tree.item(selection[0], "values")
+        if not values:
+            return None
+        name = str(values[0])
+        return next((group for group in self.grouped_inventory if group["name"] == name), None)
+
+    @staticmethod
+    def item_display_text(item):
+        """入库/出库下拉框中的物品明细文本。"""
+        spec = item.get("spec", "")
+        company = item.get("company", "") or "无公司"
+        return f"{item['name']} ({spec}) [{company}] - 库存: {item['quantity']}"
+
+    @staticmethod
+    def company_filter_value(value):
+        """把界面上的“无公司”选项还原成实际空公司值。"""
+        return "" if value == "无公司" else value
+
+    def get_quick_stock_item(self, mode):
+        """根据表格选中项确定快速操作的明细。返回 (物品, 是否终止操作)。"""
+        group = self.get_selected_group()
+        if not group:
+            return None, False
+
+        candidates = list(group.get("items", []))
+        if mode == "outbound":
+            candidates = [item for item in candidates if self.safe_int(item.get("quantity")) > 0]
+            if not candidates:
+                messagebox.showinfo("提示", "所选物品当前库存为 0，无法出库。")
+                return None, True
+
+        if len(candidates) == 1:
+            return candidates[0], False
+
+        action = "入库" if mode == "restock" else "出库"
+        chosen = self.show_stock_item_chooser(group.get("name", ""), candidates, action)
+        return chosen, chosen is None
+
+    def show_stock_item_chooser(self, name, items, action):
+        """同名物品有多个规格/公司时，让用户再选一次具体明细。"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("选择物品明细")
+        self.setup_dialog(dialog, 560, 380, resizable=False)
+        dialog.configure(bg="#f0f2f5")
+        dialog.grab_set()
+
+        tk.Label(
+            dialog,
+            text="选择物品明细",
+            font=self.title_font,
+            bg="#4e73df",
+            fg="white",
+            padx=15,
+            pady=10,
+        ).pack(fill=tk.X)
+        tk.Label(
+            dialog,
+            text=f"「{name}」有多个可用明细，请选择本次{action}的物品：",
+            bg="#f0f2f5",
+            font=self.label_font,
+            anchor="w",
+        ).pack(fill=tk.X, padx=15, pady=(12, 4))
+
+        list_frame = tk.Frame(dialog, bg="#f0f2f5")
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=8)
+
+        columns = ("spec", "company", "quantity", "code")
+        tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="browse")
+        for col, text, width in (
+            ("spec", "规格", 180),
+            ("company", "公司", 140),
+            ("quantity", "库存", 80),
+            ("code", "编码", 110),
+        ):
+            tree.heading(col, text=text, anchor=tk.CENTER)
+            tree.column(col, width=width, anchor=tk.CENTER)
+        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscroll=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        row_map = {}
+        for index, item in enumerate(items):
+            iid = f"row{index}"
+            tree.insert("", tk.END, iid=iid, values=(
+                item.get("spec", ""),
+                item.get("company", "") or "无公司",
+                item.get("quantity", 0),
+                item.get("code", ""),
+            ))
+            row_map[iid] = item
+        children = tree.get_children()
+        if children:
+            tree.selection_set(children[0])
+            tree.focus(children[0])
+
+        result = {"item": None}
+
+        def confirm():
+            selection = tree.selection()
+            if not selection:
+                messagebox.showwarning("提示", "请先选择一条物品明细。", parent=dialog)
+                return
+            result["item"] = row_map[selection[0]]
+            dialog.destroy()
+
+        def cancel():
+            dialog.destroy()
+
+        button_frame = tk.Frame(dialog, bg="#f0f2f5")
+        button_frame.pack(fill=tk.X, padx=15, pady=(0, 15))
+        tk.Button(
+            button_frame, text="取消", bg="#6c757d", fg="white",
+            font=self.button_font, padx=15, pady=5, command=cancel,
+        ).pack(side=tk.RIGHT, padx=5)
+        tk.Button(
+            button_frame, text=f"确认{action}", bg="#4e73df", fg="white",
+            font=self.button_font, padx=15, pady=5, command=confirm,
+        ).pack(side=tk.RIGHT, padx=5)
+
+        tree.bind("<Double-1>", lambda event: confirm())
+        dialog.bind("<Return>", lambda event: confirm())
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.wait_window()
+        return result["item"]
 
     @staticmethod
     def _atomic_write_bytes(path, data):
@@ -1254,6 +1385,11 @@ class InventoryApp:
             messagebox.showinfo("提示", "库存中没有物品，请先添加物品！")
             return
 
+        # 主表格已选中物品时带入对应明细；多规格时先让用户选择一次。
+        quick_item, stop = self.get_quick_stock_item("restock")
+        if stop:
+            return
+
         dialog = tk.Toplevel(self.root)
         dialog.title("物品入库")
         self.setup_dialog(dialog, 480, 700, resizable=True)
@@ -1310,32 +1446,45 @@ class InventoryApp:
             state="readonly"
         )
 
-        # 获取所有公司名称（去重）
-        companies = sorted(list(set(item.get('company', '') for item in self.inventory if item.get('company'))))
+        # 获取所有公司名称（去重）；快速带入的物品没有公司时提供“无公司”选项。
+        companies = sorted({item.get("company", "") for item in self.inventory if item.get("company")})
+        if quick_item:
+            quick_company = quick_item.get("company", "") or "无公司"
+            if quick_company not in companies:
+                companies.append(quick_company)
+                companies.sort()
         company_combobox["values"] = companies
-        if companies:
+        if quick_item:
+            company_var.set(quick_item.get("company", "") or "无公司")
+        elif companies:
             company_combobox.current(0)
         company_combobox.grid(row=1, column=0, sticky="ew", pady=(0, 15))
 
         # 使用显示文本到物品 ID 的映射，避免名称或规格中包含分隔符时解析错误。
         item_map = {}
+        id_to_display = {}
 
         def update_items_list(event=None):
-            selected_company = company_var.get()
+            selected_company = self.company_filter_value(company_var.get())
             items = []
             item_map.clear()
+            id_to_display.clear()
 
             for item in self.inventory:
                 if selected_company and item.get("company", "") != selected_company:
                     continue
-                spec = item.get("spec", "")
-                company = item.get("company", "") or "无公司"
-                display_text = f"{item['name']} ({spec}) [{company}] - 库存: {item['quantity']}"
+                display_text = self.item_display_text(item)
+                while display_text in item_map:
+                    display_text = f"{display_text} [ID:{item['id']}]"
                 items.append(display_text)
                 item_map[display_text] = item["id"]
+                id_to_display[item["id"]] = display_text
 
             item_combobox["values"] = items
-            if items:
+            preferred_display = id_to_display.get(quick_item["id"]) if quick_item else None
+            if preferred_display:
+                item_var.set(preferred_display)
+            elif items:
                 item_combobox.current(0)
             else:
                 item_combobox.set("")
@@ -1506,11 +1655,18 @@ class InventoryApp:
         canvas.yview_moveto(0)
         # 更新滚动区域
         canvas.configure(scrollregion=canvas.bbox("all"))
+        if quick_item:
+            qty_entry.focus_set()
 
     def open_update_dialog(self):
         """打开出库对话框"""
         if not self.inventory:
             messagebox.showinfo("提示", "库存中没有物品，请先添加物品！")
+            return
+
+        # 主表格已选中物品时带入对应明细；多规格时先让用户选择一次。
+        quick_item, stop = self.get_quick_stock_item("outbound")
+        if stop:
             return
 
         dialog = tk.Toplevel(self.root)
@@ -1569,32 +1725,45 @@ class InventoryApp:
             state="readonly"
         )
 
-        # 获取所有公司名称（去重）
-        companies = sorted(list(set(item.get('company', '') for item in self.inventory if item.get('company'))))
-        # companies.insert(0, "全部公司")  # 添加"全部公司"选项
+        # 获取所有公司名称（去重）；快速带入的物品没有公司时提供“无公司”选项。
+        companies = sorted({item.get("company", "") for item in self.inventory if item.get("company")})
+        if quick_item:
+            quick_company = quick_item.get("company", "") or "无公司"
+            if quick_company not in companies:
+                companies.append(quick_company)
+                companies.sort()
         company_combobox["values"] = companies
-        company_combobox.current(0)
+        if quick_item:
+            company_var.set(quick_item.get("company", "") or "无公司")
+        elif companies:
+            company_combobox.current(0)
         company_combobox.grid(row=1, column=0, sticky="ew", pady=(0, 15))
 
         item_map = {}
+        id_to_display = {}
 
         def update_items_list(event=None):
-            selected_company = company_var.get()
+            selected_company = self.company_filter_value(company_var.get())
             items = []
             item_map.clear()
+            id_to_display.clear()
 
             for item in self.inventory:
-                if selected_company != "全部公司" and item.get("company", "") != selected_company:
+                if selected_company and item.get("company", "") != selected_company:
                     continue
-                if item["quantity"] > 0:
-                    spec = item.get("spec", "")
-                    company = item.get("company", "") or "无公司"
-                    display_text = f"{item['name']} ({spec}) [{company}] - 库存: {item['quantity']}"
+                if self.safe_int(item.get("quantity")) > 0:
+                    display_text = self.item_display_text(item)
+                    while display_text in item_map:
+                        display_text = f"{display_text} [ID:{item['id']}]"
                     items.append(display_text)
                     item_map[display_text] = item["id"]
+                    id_to_display[item["id"]] = display_text
 
             item_combobox["values"] = items
-            if items:
+            preferred_display = id_to_display.get(quick_item["id"]) if quick_item else None
+            if preferred_display:
+                item_var.set(preferred_display)
+            elif items:
                 item_combobox.current(0)
             else:
                 item_combobox.set("")
@@ -1883,6 +2052,8 @@ class InventoryApp:
         canvas.yview_moveto(0)
         # 更新滚动区域
         canvas.configure(scrollregion=canvas.bbox("all"))
+        if quick_item:
+            qty_entry.focus_set()
 
     def open_history_dialog(self):
         """打开操作记录对话框，支持关键词、公司和日期筛选。"""
@@ -2093,6 +2264,17 @@ class InventoryApp:
                 font=self.label_font,
                 wraplength=480
             ).pack(pady=5)
+
+            image_dialog.update_idletasks()
+
+            def focus_preview():
+                if image_dialog.winfo_exists():
+                    image_dialog.lift()
+                    image_dialog.focus_force()
+
+            # 双击记录后立即把焦点交给图片预览窗口，不需要用户再手动点击。
+            focus_preview()
+            image_dialog.after(60, focus_preview)
 
         except Exception as e:
             messagebox.showerror("错误", f"无法加载图片: {str(e)}")

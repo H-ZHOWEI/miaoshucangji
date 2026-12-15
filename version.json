@@ -1,9 +1,9 @@
 {
-  "version": "1.1.9",
+  "version": "1.2.0",
   "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaoshucangji/e012d4fd5e33c8fd79da1b68b56be26330cfb560/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe",
-  "notes": "点击“低库存物品”卡片打开“需补货物品清单”，只显示需补货物品，支持按公司筛选、关键词搜索和复制购买链接；更新下载按最新提交 SHA 获取，避免缓存导致下载到旧版本。",
-  "sha256": "59BC84DBBAA3DB16E9C74D622769E93370C9280056D77F850C237E217C99708B",
-  "size": 30132836,
+  "notes": "选中库存物品后可直接入库/出库，多规格时会再让你选一次；双击操作记录图片时预览窗口自动聚焦。",
+  "sha256": "DC1E662EE41E5684190BC543D657F254AB8134F8A42A4E4101F87A12E0790E1E",
+  "size": 30136341,
   "pub_date": "2026-12-15",
   "mandatory": false
 }
