@@ -5,6 +5,9 @@ record_images/
 备份/
 backup/
 *.bak
+app_settings.json
+.workbuddy/
+.publish_staging/
 
 # ==== 构建产物 ====
 build/

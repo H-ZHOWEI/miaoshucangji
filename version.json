@@ -1,0 +1,9 @@
+{
+  "version": "1.1.1",
+  "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaoshucangji/main/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe",
+  "notes": "恢复统一低库存规则：数量小于 2 才提示补货；移除单独补货阈值；修复线上更新清单缺失时的错误提示，在线更新配置完成后可正常检查下载。",
+  "sha256": "EAE86699FF6192E8B34899FBBBBFD9D65BCF821F906DBC0A12ABDB12E4546A86",
+  "size": 30127766,
+  "pub_date": "2026-12-15",
+  "mandatory": false
+}

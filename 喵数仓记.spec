@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['reminder_app.py'],
+    ['E:/喵数仓记/reminder_app.py'],
     pathex=[],
     binaries=[],
     datas=[],
@@ -12,6 +12,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[],
     noarchive=False,
+    optimize=0,
 )
 pyz = PYZ(a.pure)
 
@@ -34,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['application-note.ico'],
+    icon=['E:\\喵数仓记\\application-note.ico'],
 )

@@ -1,24 +1,78 @@
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+from urllib.parse import quote, unquote, urlparse
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
 import tkinter as tk
 from tkinter import filedialog
 from PIL import Image, ImageTk
-import shutil
-from tkinter import ttk, messagebox, font, filedialog
-from datetime import datetime
-import csv
-import os
-import re
+from tkinter import ttk, messagebox, font
+
+
+APP_VERSION = "1.1.1"
+GITHUB_OWNER = "H-ZHOWEI"
+GITHUB_REPO = "miaoshucangji"
+GITHUB_BRANCH = "main"
+UPDATE_MANIFEST_URLS = [
+    f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_BRANCH}/version.json",
+    f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/{GITHUB_BRANCH}/version.json",
+]
+INVENTORY_FIELDS = [
+    "id", "code", "name", "spec", "quantity", "company", "last_updated",
+    "category", "purchase_link", "unit", "location",
+]
+RECORD_FIELDS = [
+    "id", "type", "item_id", "code", "name", "spec", "quantity", "company",
+    "department", "recipient", "date", "operation_date", "notes", "image_path",
+]
 
 
 class InventoryApp:
     def __init__(self, root):
         self.root = root
         self.root.title("喵数仓记 - 仓库库存管理系统")
-        self.root.geometry("1200x700")
         self.root.configure(bg="#f0f2f5")
 
+        # 数据始终以程序所在目录为基准，避免从不同工作目录启动时读错数据。
+        if getattr(sys, "frozen", False):
+            self.app_dir = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            self.app_dir = os.path.dirname(os.path.abspath(__file__))
+        self.data_dir = self.app_dir
+        self.inventory_path = os.path.join(self.data_dir, "inventory.csv")
+        self.records_path = os.path.join(self.data_dir, "records.csv")
+        self.images_dir = os.path.join(self.data_dir, "record_images")
+        self.backup_dir = os.path.join(self.data_dir, "backups")
+        self.settings_path = os.path.join(self.data_dir, "app_settings.json")
+        self.settings = self.load_settings()
+        self.update_info = None
+        self.update_source = ""
+        self.update_banner = None
+        self._loading = False
+
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        win_w = min(1200, max(900, screen_w - 80))
+        win_h = min(760, max(620, screen_h - 100))
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(900, 600)
+
         try:
-            self.root.iconbitmap("application-note.ico")
-        except:
+            self.root.iconbitmap(os.path.join(self.app_dir, "application-note.ico"))
+        except Exception:
             pass
 
         # 创建自定义字体
@@ -46,132 +100,295 @@ class InventoryApp:
         self.create_footer()
 
         self.update_stats()
+        self.root.after(800, lambda: self.check_update(silent=True))
+
+    def load_settings(self):
+        try:
+            if os.path.exists(self.settings_path):
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
+
+    def save_settings(self):
+        tmp = self.settings_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.settings_path)
+
+    @staticmethod
+    def safe_int(value, default=0):
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def date_key(value):
+        try:
+            return datetime.strptime(str(value), "%Y-%m-%d")
+        except (TypeError, ValueError):
+            return datetime.min
+
+    def normalize_item(self, row):
+        row = dict(row)
+        row["id"] = str(row.get("id", "")).strip()
+        row["code"] = str(row.get("code", "") or "").strip()
+        row["name"] = str(row.get("name", "") or "").strip()
+        row["spec"] = str(row.get("spec", "") or "").strip()
+        row["company"] = str(row.get("company", "") or "").strip()
+        row["quantity"] = self.safe_int(row.get("quantity", 0), 0)
+        row["last_updated"] = str(row.get("last_updated", "") or "")
+        row["category"] = str(row.get("category", "") or "非月度采购物品")
+        row["purchase_link"] = str(row.get("purchase_link", "") or "").strip()
+        row.pop("min_stock", None)
+        row["unit"] = str(row.get("unit", "") or "件").strip() or "件"
+        row["location"] = str(row.get("location", "") or "").strip()
+        return row
+
+    def normalize_record(self, row):
+        row = dict(row)
+        row["id"] = str(row.get("id", "")).strip()
+        row["type"] = str(row.get("type", "") or "update").strip()
+        row["item_id"] = str(row.get("item_id", "") or "").strip()
+        row["quantity"] = self.safe_int(row.get("quantity", 0), 0)
+        row["operation_date"] = str(row.get("operation_date", "") or row.get("date", "") or "")
+        row["date"] = str(row.get("date", "") or row.get("operation_date", "") or "")
+        for key in ("code", "name", "spec", "company", "department", "recipient", "notes", "image_path"):
+            row[key] = str(row.get(key, "") or "")
+        return row
+
+    def _read_csv(self, path, default_fields):
+        if not os.path.exists(path):
+            return []
+        with open(path, "r", newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames is None:
+                return []
+            return [dict(row) for row in reader]
+
+    def _preserve_bad_file(self, path):
+        if not os.path.exists(path):
+            return
+        os.makedirs(self.backup_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        shutil.copy2(path, os.path.join(self.backup_dir, f"异常文件_{os.path.basename(path)}_{stamp}"))
 
     def load_data(self):
-        """加载库存和记录数据"""
-        # 尝试从CSV文件加载库存
-        if os.path.exists("inventory.csv"):
-            with open("inventory.csv", "r", newline="", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    # 转换数量为整数
-                    row["quantity"] = int(row["quantity"])
-                    # 检查是否存在规格字段，如果没有则添加空字符串
-                    if "spec" not in row:
-                        row["spec"] = ""
-                    # 检查是否存在物品编码字段，如果没有则添加空字符串
-                    if "code" not in row:
-                        row["code"] = ""
-                    # 添加类别字段，默认为非月度采购物品
-                    if "category" not in row:
-                        row["category"] = "非月度采购物品"
-                    # 添加购买链接字段，默认为空字符串
-                    if "purchase_link" not in row:
-                        row["purchase_link"] = ""
-                    self.inventory.append(row)
+        """加载库存和记录数据，兼容旧版 CSV。"""
+        self.inventory = []
+        self.records = []
+        warnings = []
+        try:
+            self.inventory = [self.normalize_item(r) for r in self._read_csv(self.inventory_path, INVENTORY_FIELDS)]
+        except Exception as exc:
+            self._preserve_bad_file(self.inventory_path)
+            warnings.append(f"库存文件读取失败，已保留异常文件备份：{exc}")
+        try:
+            self.records = [self.normalize_record(r) for r in self._read_csv(self.records_path, RECORD_FIELDS)]
+            self.records.sort(key=lambda x: (self.date_key(x.get("operation_date")), self.safe_int(x.get("id"))), reverse=True)
+        except Exception as exc:
+            self._preserve_bad_file(self.records_path)
+            warnings.append(f"记录文件读取失败，已保留异常文件备份：{exc}")
+        if warnings:
+            messagebox.showwarning("数据读取提示", "\n".join(warnings))
 
-        # 尝试从CSV文件加载记录
-        if os.path.exists("records.csv"):
-            with open("records.csv", "r", newline="", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    # 转换数量为整数
-                    row["quantity"] = int(row["quantity"])
-
-                    # 兼容旧数据：如果没有operation_date字段，则使用date字段的值
-                    if "operation_date" not in row:
-                        row["operation_date"] = row["date"]
-
-                    # 兼容旧数据：如果没有image_path字段，则添加空字符串
-                    if "image_path" not in row:
-                        row["image_path"] = ""
-
-                    # 兼容旧数据：如果没有code字段，则添加空字符串
-                    if "code" not in row:
-                        row["code"] = ""
-
-                    self.records.append(row)
-
-            # 将记录按操作日期倒序排列（最新的在最上面）
-            self.records.sort(key=lambda x: datetime.strptime(x["operation_date"], "%Y-%m-%d"), reverse=True)
+    def item_status(self, item):
+        # 恢复旧版统一规则：只有数量小于 2 才标记为需补货。
+        return "需补货" if item["quantity"] < 2 else "库存充足"
 
     def group_items(self):
-        """按物品名称分组库存"""
-        self.grouped_inventory = []
+        """按物品名称分组；同编码不同规格保留为独立明细。"""
         grouped_dict = {}
-
         for item in self.inventory:
-            key = f"{item['name']}"
-            if key not in grouped_dict:
-                grouped_dict[key] = {
-                    "key": key,
-                    "name": item["name"],
-                    "quantity": 0,
-                    "last_updated": "0000-00-00",
-                    "items": []
-                }
-
-            grouped_dict[key]["quantity"] += item["quantity"]
-
-            if item.get("last_updated", "0000-00-00") > grouped_dict[key]["last_updated"]:
-                grouped_dict[key]["last_updated"] = item["last_updated"]
-
-            grouped_dict[key]["items"].append(item)
-
+            key = item["name"]
+            group = grouped_dict.setdefault(key, {
+                "key": key,
+                "name": item["name"],
+                "quantity": 0,
+                "last_updated": "0000-00-00",
+                "items": [],
+            })
+            group["quantity"] += item["quantity"]
+            group["last_updated"] = max(group["last_updated"], item.get("last_updated", ""))
+            group["items"].append(item)
         self.grouped_inventory = list(grouped_dict.values())
-        self.grouped_inventory.sort(key=lambda x: x["last_updated"], reverse=True)
-
-        # 修改状态逻辑 - 现在状态仅用于分组显示，不影响统计
+        self.grouped_inventory.sort(key=lambda x: (self.date_key(x.get("last_updated")), x["name"]), reverse=True)
         for group in self.grouped_inventory:
-            # 检查组内是否有月度采购物品且数量<2
-            has_low_monthly = any(
-                item["quantity"] < 2 and item["category"] == "月度采购物品"
-                for item in group["items"]
-            )
+            group["status"] = "需补货" if any(self.item_status(i) == "需补货" for i in group["items"]) else "库存充足"
+            group["spec_count"] = len({i.get("spec", "") for i in group["items"]})
+            group["low_count"] = sum(1 for i in group["items"] if self.item_status(i) == "需补货")
 
-            # 检查组内是否有任何物品数量<2（无论类别）
-            has_any_low = any(item["quantity"] < 2 for item in group["items"])
+    @staticmethod
+    def _atomic_write_bytes(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
-            # 状态逻辑：
-            # 1. 如果有月度采购物品且数量<2 -> 需补货
-            # 2. 否则 -> 库存充足（即使有非月度采购物品数量<2）
-            if has_low_monthly:
-                group["status"] = "需补货"
-            else:
-                group["status"] = "库存充足"
+    @staticmethod
+    def _csv_bytes(rows, fields):
+        class _Sink:
+            def __init__(self):
+                self.chunks = []
+
+            def write(self, text):
+                self.chunks.append(text)
+                return len(text)
+
+        import io
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        return buf.getvalue().encode("utf-8-sig")
+
+    def backup_data(self, full=False, label="auto"):
+        """保存前自动备份 CSV；完整备份包含图片。"""
+        os.makedirs(self.backup_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        if full:
+            path = os.path.join(self.backup_dir, f"喵数仓记_{label}_{stamp}.zip")
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for p in (self.inventory_path, self.records_path, self.settings_path):
+                    if os.path.exists(p):
+                        zf.write(p, os.path.basename(p))
+                if os.path.isdir(self.images_dir):
+                    for root, _, files in os.walk(self.images_dir):
+                        for name in files:
+                            p = os.path.join(root, name)
+                            zf.write(p, os.path.relpath(p, self.data_dir))
+            return path
+        folder = os.path.join(self.backup_dir, f"{label}_{stamp}")
+        os.makedirs(folder, exist_ok=False)
+        for p in (self.inventory_path, self.records_path, self.settings_path):
+            if os.path.exists(p):
+                shutil.copy2(p, os.path.join(folder, os.path.basename(p)))
+        return folder
+
+    def save_data(self):
+        """以临时文件 + 原子替换方式同时保存库存和记录。"""
+        inv_bytes = self._csv_bytes(self.inventory, INVENTORY_FIELDS)
+        rec_bytes = self._csv_bytes(self.records, RECORD_FIELDS)
+        had_data = os.path.exists(self.inventory_path) or os.path.exists(self.records_path)
+        if had_data:
+            self.backup_data(full=False, label="auto")
+
+        old_inv = open(self.inventory_path, "rb").read() if os.path.exists(self.inventory_path) else None
+        old_rec = open(self.records_path, "rb").read() if os.path.exists(self.records_path) else None
+        inv_tmp = self.inventory_path + ".tmp"
+        rec_tmp = self.records_path + ".tmp"
+        try:
+            self._atomic_write_bytes(inv_tmp, inv_bytes)
+            self._atomic_write_bytes(rec_tmp, rec_bytes)
+            os.replace(inv_tmp, self.inventory_path)
+            try:
+                os.replace(rec_tmp, self.records_path)
+            except Exception:
+                if old_inv is None:
+                    if os.path.exists(self.inventory_path):
+                        os.remove(self.inventory_path)
+                else:
+                    self._atomic_write_bytes(self.inventory_path, old_inv)
+                raise
+        finally:
+            for p in (inv_tmp, rec_tmp):
+                if os.path.exists(p):
+                    os.remove(p)
 
     def save_inventory(self):
-        """保存库存数据到CSV文件"""
-        if not self.inventory:
-            return
-
-        with open("inventory.csv", "w", newline="", encoding="utf-8") as f:
-            # 确保包含category和purchase_link字段
-            fieldnames = ["id", "code", "name", "spec", "quantity", "company", "last_updated", "category",
-                          "purchase_link"]
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(self.inventory)
+        self.save_data()
 
     def save_records(self):
-        """保存记录数据到CSV文件"""
-        if not self.records:
+        self.save_data()
+
+    def next_item_id(self):
+        return max((self.safe_int(i.get("id")) for i in self.inventory), default=0) + 1
+
+    def next_record_id(self):
+        return max((self.safe_int(r.get("id")) for r in self.records), default=0) + 1
+
+    def resolve_image_path(self, image_path):
+        if not image_path:
+            return ""
+        if os.path.isabs(image_path):
+            return image_path
+        return os.path.join(self.data_dir, image_path)
+
+    def store_image(self, source_path, item):
+        """压缩并保存上传图片，返回相对路径。"""
+        ext = os.path.splitext(source_path)[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".bmp", ".webp"):
+            raise ValueError("不支持的图片格式")
+        month_dir = os.path.join(self.images_dir, datetime.now().strftime("%Y%m"))
+        os.makedirs(month_dir, exist_ok=True)
+        safe_label = re.sub(r'[\\/*?:"<>|]', "", f"{item.get('name', '物品')}_{item.get('spec', '')}")[:60]
+        filename = f"{safe_label}_{datetime.now().strftime('%Y%m%d%H%M%S_%f')}.jpg"
+        dest = os.path.join(month_dir, filename)
+        with Image.open(source_path) as img:
+            img = img.convert("RGB")
+            img.thumbnail((1600, 1600), Image.LANCZOS)
+            img.save(dest, "JPEG", quality=85, optimize=True)
+        return os.path.relpath(dest, self.data_dir)
+
+    def open_data_folder(self):
+        try:
+            os.startfile(self.data_dir)
+        except Exception as exc:
+            messagebox.showerror("错误", f"无法打开数据目录：{exc}")
+
+    def create_full_backup(self):
+        try:
+            path = self.backup_data(full=True, label="完整备份")
+            messagebox.showinfo("备份完成", f"完整备份已保存到：\n{path}")
+        except Exception as exc:
+            messagebox.showerror("备份失败", f"备份失败：{exc}")
+
+    def restore_backup(self):
+        path = filedialog.askopenfilename(
+            title="选择喵数仓记备份文件",
+            filetypes=[("喵数仓记备份", "*.zip")],
+            initialdir=self.backup_dir if os.path.isdir(self.backup_dir) else self.data_dir,
+        )
+        if not path:
             return
-
-        # 确保所有记录字典都有相同的键
-        # 获取所有可能的字段名
-        fieldnames = set()
-        for record in self.records:
-            fieldnames.update(record.keys())
-
-        # 转换为列表并确保有固定的顺序
-        fieldnames = ["id", "type", "item_id", "code", "name", "spec", "quantity",
-                      "company", "department", "recipient", "date", "operation_date", "notes", "image_path"]
-
-        with open("records.csv", "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(self.records)
+        if not messagebox.askyesno("确认恢复", "恢复备份会覆盖当前库存和记录。程序会先自动备份当前数据。\n\n确定继续吗？"):
+            return
+        try:
+            safety = self.backup_data(full=True, label="恢复前安全备份")
+            with tempfile.TemporaryDirectory() as tmp:
+                with zipfile.ZipFile(path, "r") as zf:
+                    zf.extractall(tmp)
+                inv = os.path.join(tmp, "inventory.csv")
+                rec = os.path.join(tmp, "records.csv")
+                if not os.path.exists(inv) or not os.path.exists(rec):
+                    raise ValueError("备份中缺少 inventory.csv 或 records.csv")
+                # 先验证文件可读，再覆盖当前数据。
+                with open(inv, "r", newline="", encoding="utf-8-sig") as f:
+                    list(csv.DictReader(f))
+                with open(rec, "r", newline="", encoding="utf-8-sig") as f:
+                    list(csv.DictReader(f))
+                shutil.copy2(inv, self.inventory_path)
+                shutil.copy2(rec, self.records_path)
+                src_images = os.path.join(tmp, "record_images")
+                if os.path.isdir(src_images):
+                    shutil.copytree(src_images, self.images_dir, dirs_exist_ok=True)
+            self.load_data()
+            self.update_table()
+            self.update_stats()
+            messagebox.showinfo("恢复完成", f"数据已恢复。\n恢复前数据备份：{safety}")
+        except Exception as exc:
+            messagebox.showerror("恢复失败", f"恢复失败，当前数据未被替换：{exc}")
 
     def create_header(self):
         """创建页面头部"""
@@ -205,7 +422,7 @@ class InventoryApp:
 
         self.subtitle_label = tk.Label(
             title_frame,
-            text="智能仓库库存管理系统",
+            text=f"智能仓库库存管理系统  |  v{APP_VERSION}",
             font=self.subtitle_font,
             bg="#4e73df",
             fg="#e6e6ff"
@@ -284,9 +501,36 @@ class InventoryApp:
         )
         self.history_btn.pack(side=tk.LEFT, padx=5)
 
+        # 非模态更新横幅，发现新版时显示，不打断当前操作。
+        self.update_banner = tk.Frame(self.root, bg="#fff3cd", height=42)
+        self.update_message = tk.StringVar(value="")
+        tk.Label(
+            self.update_banner,
+            textvariable=self.update_message,
+            bg="#fff3cd",
+            fg="#664d03",
+            font=self.label_font,
+            anchor="w",
+        ).pack(side=tk.LEFT, padx=12, fill=tk.X, expand=True)
+        tk.Button(
+            self.update_banner, text="立即更新", bg="#f6c23e", fg="white",
+            font=self.button_font, bd=0, padx=10, command=self.start_update,
+        ).pack(side=tk.RIGHT, padx=4)
+        tk.Button(
+            self.update_banner, text="跳过此版本", bg="#6c757d", fg="white",
+            font=self.button_font, bd=0, padx=10,
+            command=lambda: self.skip_update(self.update_info),
+        ).pack(side=tk.RIGHT, padx=4)
+        tk.Button(
+            self.update_banner, text="稍后再说", bg="#adb5bd", fg="white",
+            font=self.button_font, bd=0, padx=10,
+            command=lambda: self.update_banner.pack_forget(),
+        ).pack(side=tk.RIGHT, padx=4)
+
     def create_stats(self):
         """创建统计信息卡片（圆角设计）"""
         stats_frame = tk.Frame(self.root, bg="#f0f2f5")
+        self.stats_frame = stats_frame
         stats_frame.pack(fill=tk.X, padx=20, pady=(0, 20))
 
         # 库存物品总数（圆角卡片）
@@ -367,7 +611,7 @@ class InventoryApp:
         text_frame3 = tk.Frame(stat3, bg="white")
         text_frame3.pack(side=tk.LEFT, padx=10, pady=10)
 
-        low_stock = sum(1 for item in self.inventory if item["quantity"] < 2)
+        low_stock = sum(1 for item in self.inventory if self.item_status(item) == "需补货")
         self.low_stock_items = tk.Label(
             text_frame3,
             text=str(low_stock),
@@ -437,7 +681,7 @@ class InventoryApp:
         table_wrapper.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
         # 创建表格 - 只显示四列
-        columns = ("name", "quantity", "last_updated", "status")
+        columns = ("name", "spec_count", "quantity", "last_updated", "status")
         self.tree = ttk.Treeview(
             table_wrapper,
             columns=columns,
@@ -454,15 +698,17 @@ class InventoryApp:
 
         # 设置列标题（居中显示）
         self.tree.heading("name", text="物品名称", anchor=tk.CENTER)
+        self.tree.heading("spec_count", text="规格数", anchor=tk.CENTER)
         self.tree.heading("quantity", text="当前库存", anchor=tk.CENTER)
         self.tree.heading("last_updated", text="最近操作日期", anchor=tk.CENTER)
         self.tree.heading("status", text="状态", anchor=tk.CENTER)
 
         # 设置列宽（居中显示）
         self.tree.column("name", width=300, anchor=tk.CENTER)
-        self.tree.column("quantity", width=150, anchor=tk.CENTER)
-        self.tree.column("last_updated", width=200, anchor=tk.CENTER)
-        self.tree.column("status", width=150, anchor=tk.CENTER)
+        self.tree.column("spec_count", width=90, anchor=tk.CENTER)
+        self.tree.column("quantity", width=130, anchor=tk.CENTER)
+        self.tree.column("last_updated", width=180, anchor=tk.CENTER)
+        self.tree.column("status", width=130, anchor=tk.CENTER)
 
         # 添加滚动条
         scrollbar = ttk.Scrollbar(table_wrapper, orient=tk.VERTICAL, command=self.tree.yview)
@@ -490,6 +736,7 @@ class InventoryApp:
             tags = ("red_font",) if group["status"] == "需补货" else ()
             self.tree.insert("", tk.END, values=(
                 group["name"],
+                group["spec_count"],
                 group["quantity"],
                 group["last_updated"],
                 group["status"]
@@ -506,38 +753,80 @@ class InventoryApp:
         for item in self.tree.get_children():
             self.tree.delete(item)
 
-        # 添加过滤后的数据
+        # 搜索名称、编码、规格、公司、库位和购买链接。
         for group in self.grouped_inventory:
-            if search_term in group["name"].lower():
+            haystack = [group["name"]]
+            for item in group["items"]:
+                haystack.extend([
+                    item.get("code", ""), item.get("spec", ""), item.get("company", ""),
+                    item.get("location", ""), item.get("purchase_link", ""),
+                ])
+            if search_term in " ".join(haystack).lower():
                 tags = ("red_font",) if group["status"] == "需补货" else ()
                 self.tree.insert("", tk.END, values=(
                     group["name"],
+                    group["spec_count"],
                     group["quantity"],
                     group["last_updated"],
                     group["status"]
                 ), tags=tags)
 
     def create_footer(self):
-        """创建页脚"""
-        footer_frame = tk.Frame(self.root, bg="#f0f2f5", height=30)
-        footer_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
+        """创建页脚和常用工具入口。"""
+        footer_frame = tk.Frame(self.root, bg="#f0f2f5")
+        footer_frame.pack(fill=tk.X, padx=10, pady=(0, 8))
 
         tk.Label(
             footer_frame,
-            text="© 2025 喵数仓记仓库管理系统 | 设计：爱吃蟹黄先生 | 版本 v1.0",
+            text=f"v{APP_VERSION}  |  数据目录：{self.data_dir}",
             font=self.label_font,
             fg="#6c757d",
-            bg="#f0f2f5"
-        ).pack(pady=5)
+            bg="#f0f2f5",
+        ).pack(side=tk.LEFT)
+
+        self.update_status_var = tk.StringVar(value="点击检查更新")
+        tk.Label(
+            footer_frame,
+            textvariable=self.update_status_var,
+            font=self.label_font,
+            fg="#6c757d",
+            bg="#f0f2f5",
+        ).pack(side=tk.LEFT, padx=12)
+
+        tk.Button(
+            footer_frame, text="智能分析", bg="#36b9cc", fg="white",
+            font=self.button_font, bd=0, padx=10, command=self.open_smart_analysis,
+        ).pack(side=tk.RIGHT, padx=3)
+        tk.Button(
+            footer_frame, text="备份/恢复", bg="#4e73df", fg="white",
+            font=self.button_font, bd=0, padx=10, command=self.open_backup_dialog,
+        ).pack(side=tk.RIGHT, padx=3)
+        tk.Button(
+            footer_frame, text="数据目录", bg="#6c757d", fg="white",
+            font=self.button_font, bd=0, padx=10, command=self.open_data_folder,
+        ).pack(side=tk.RIGHT, padx=3)
+        tk.Button(
+            footer_frame, text="检查更新", bg="#1cc88a", fg="white",
+            font=self.button_font, bd=0, padx=10, command=lambda: self.check_update(silent=False),
+        ).pack(side=tk.RIGHT, padx=3)
+
+    def setup_dialog(self, dialog, width, height, resizable=True):
+        """居中对话框，并限制在屏幕可见范围内。"""
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        width = min(width, screen_w - 60)
+        height = min(height, screen_h - 80)
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 2)
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        dialog.resizable(resizable, resizable)
+        dialog.transient(self.root)
 
     def open_add_dialog(self):
         """打开新增物品对话框"""
         dialog = tk.Toplevel(self.root)
         dialog.title("新增物品")
-        dialog.geometry("400x900")  # 增加高度以容纳新字段
-        dialog.resizable(False, False)
-        dialog.transient(self.root)
-        # dialog.grab_set()
+        self.setup_dialog(dialog, 460, 820, resizable=True)
 
         # 设置对话框背景
         dialog.configure(bg="#f0f2f5")
@@ -684,9 +973,20 @@ class InventoryApp:
         purchase_link_entry = tk.Entry(form_frame, textvariable=purchase_link_var, font=self.entry_font, width=30)
         purchase_link_entry.grid(row=23, column=0, sticky="ew", pady=(0, 20))
 
+        # 库位字段（补货规则恢复为统一“数量小于 2”，不再单独设置阈值）
+        tk.Label(form_frame, text="计量单位", bg="#f0f2f5", font=self.label_font).grid(row=24, column=0, sticky="w", pady=(0, 5))
+        unit_var = tk.StringVar(value="件")
+        unit_entry = tk.Entry(form_frame, textvariable=unit_var, font=self.entry_font, width=30)
+        unit_entry.grid(row=25, column=0, sticky="ew", pady=(0, 15))
+
+        tk.Label(form_frame, text="存放位置", bg="#f0f2f5", font=self.label_font).grid(row=26, column=0, sticky="w", pady=(0, 5))
+        location_var = tk.StringVar()
+        location_entry = tk.Entry(form_frame, textvariable=location_var, font=self.entry_font, width=30)
+        location_entry.grid(row=27, column=0, sticky="ew", pady=(0, 20))
+
         # 按钮（确保在可见区域）
         btn_frame = tk.Frame(form_frame, bg="#f0f2f5")
-        btn_frame.grid(row=24, column=0, sticky="e", pady=(10, 0))
+        btn_frame.grid(row=28, column=0, sticky="e", pady=(10, 0))
 
         def submit():
             """提交新增表单"""
@@ -700,7 +1000,9 @@ class InventoryApp:
             date = date_var.get().strip()
             operation_date = operation_date_var.get().strip()
             notes = notes_var.get().strip()
-            purchase_link = purchase_link_var.get().strip()  # 获取购买链接
+            purchase_link = purchase_link_var.get().strip()
+            unit = unit_var.get().strip() or "件"
+            location = location_var.get().strip()
 
             # 验证输入
             if not code or not name or not qty or not spec:
@@ -711,52 +1013,54 @@ class InventoryApp:
                 qty = int(qty)
                 if qty <= 0:
                     raise ValueError
+                datetime.strptime(date, "%Y-%m-%d")
+                datetime.strptime(operation_date, "%Y-%m-%d")
             except ValueError:
-                messagebox.showerror("错误", "数量必须是正整数！")
+                messagebox.showerror("错误", "数量必须为正整数，日期格式为 YYYY-MM-DD！")
                 return
 
-            # 查找是否已存在该物品的相同规格
+            # 同一编码可以对应多个规格；只有编码、名称、规格、公司都相同才合并。
             existing_item = next((item for item in self.inventory
-                                  if item["name"].lower().strip() == name.lower().strip()
+                                  if item.get("code", "").lower().strip() == code.lower().strip()
+                                  and item["name"].lower().strip() == name.lower().strip()
                                   and item.get("spec", "").lower().strip() == spec.lower().strip()
                                   and item.get("company", "").lower().strip() == company.lower().strip()), None)
 
             # 在创建新物品时添加category字段和purchase_link字段
             if existing_item:
-                # 更新现有物品
                 existing_item["quantity"] += qty
                 existing_item["last_updated"] = date
-                # 只有在新增时才更新类别和购买链接
-                if "category" not in existing_item:
-                    existing_item["category"] = category_var.get()
-                if "purchase_link" not in existing_item or not existing_item["purchase_link"]:
+                existing_item["category"] = category_var.get()
+                if purchase_link:
                     existing_item["purchase_link"] = purchase_link
+                existing_item["unit"] = unit
+                existing_item["location"] = location
+                item_id = existing_item["id"]
             else:
                 # 创建新物品
-                new_id = max(int(item["id"]) for item in self.inventory) + 1 if self.inventory else 1
+                item_id = self.next_item_id()
                 self.inventory.append({
-                    "id": str(new_id),
+                    "id": str(item_id),
                     "code": code,
                     "name": name,
                     "spec": spec,
                     "quantity": qty,
                     "company": company,
                     "last_updated": date,
-                    "category": category_var.get(),  # 添加类别字段
-                    "purchase_link": purchase_link  # 添加购买链接字段
+                    "category": category_var.get(),
+                    "purchase_link": purchase_link,
+                    "unit": unit,
+                    "location": location,
                 })
 
             # 记录操作（添加到记录列表开头，确保最新记录在最上面）
-            if self.records:
-                record_id = max(int(record["id"]) for record in self.records) + 1
-            else:
-                record_id = 1
+            record_id = self.next_record_id()
 
             # 将新记录插入到列表开头（确保最新记录在最上面）
             new_record = {
-                "id": str(record_id),  # 保存为字符串以保持一致性
+                "id": str(record_id),
                 "type": "add",
-                "item_id": existing_item["id"] if existing_item else new_id,
+                "item_id": str(item_id),
                 "code": code,
                 "name": name,
                 "spec": spec,
@@ -765,14 +1069,16 @@ class InventoryApp:
                 "department": dept,
                 "recipient": recipient,
                 "date": date,  # 物品新增时间
-                "operation_date": operation_date,  # 操作时间
-                "notes": notes
+                "operation_date": operation_date,
+                "notes": notes,
+                "image_path": "",
             }
             self.records.insert(0, new_record)
 
             # 保存数据
-            self.save_inventory()
-            self.save_records()
+            if not self.commit_data():
+                submit_btn.config(state="normal") if "submit_btn" in locals() else None
+                return
 
             # 更新UI
             self.update_table()
@@ -824,9 +1130,7 @@ class InventoryApp:
 
         dialog = tk.Toplevel(self.root)
         dialog.title("修改物品名称")
-        dialog.geometry("410x250")
-        dialog.transient(self.root)
-        # dialog.grab_set()
+        self.setup_dialog(dialog, 460, 260, resizable=False)
 
         # 设置对话框背景
         dialog.configure(bg="#f0f2f5")
@@ -875,13 +1179,35 @@ class InventoryApp:
                 messagebox.showerror("错误", "新物品名称不能为空！")
                 return
 
-            # 更新所有相关物品记录
+            # 更新所有相关物品和历史记录中的名称，保持追溯一致。
+            affected_ids = {item["id"] for item in self.inventory if item["name"] == old_name}
             for item in self.inventory:
                 if item["name"] == old_name:
                     item["name"] = new_name
+            for record in self.records:
+                if record.get("item_id") in affected_ids or record.get("name") == old_name:
+                    record["name"] = new_name
+            self.records.insert(0, {
+                "id": str(self.next_record_id()),
+                "type": "update",
+                "item_id": "",
+                "code": "",
+                "name": new_name,
+                "spec": "",
+                "quantity": 0,
+                "company": "",
+                "department": "",
+                "recipient": "",
+                "date": datetime.now().strftime("%Y-%m-%d"),
+                "operation_date": datetime.now().strftime("%Y-%m-%d"),
+                "notes": f"物品名称修改：{old_name} → {new_name}",
+                "image_path": "",
+            })
 
             # 保存数据
-            self.save_inventory()
+            if not self.commit_data():
+                submit_btn.config(state="normal") if "submit_btn" in locals() else None
+                return
 
             # 更新UI
             self.update_table()
@@ -925,10 +1251,7 @@ class InventoryApp:
 
         dialog = tk.Toplevel(self.root)
         dialog.title("物品入库")
-        dialog.geometry("450x700")
-        dialog.resizable(True, True)
-        dialog.transient(self.root)
-        # dialog.grab_set()
+        self.setup_dialog(dialog, 480, 700, resizable=True)
 
         # 设置对话框背景
         dialog.configure(bg="#f0f2f5")
@@ -989,22 +1312,22 @@ class InventoryApp:
             company_combobox.current(0)
         company_combobox.grid(row=1, column=0, sticky="ew", pady=(0, 15))
 
-        # 当公司选择变化时更新物品列表
+        # 使用显示文本到物品 ID 的映射，避免名称或规格中包含分隔符时解析错误。
+        item_map = {}
+
         def update_items_list(event=None):
             selected_company = company_var.get()
             items = []
+            item_map.clear()
 
             for item in self.inventory:
-                # 如果选择了特定公司，只显示该公司的物品
-                if selected_company and item.get('company', '') != selected_company:
+                if selected_company and item.get("company", "") != selected_company:
                     continue
-
-                spec = item.get('spec', '')
-                display_text = f"{item['name']}"
-                if spec:
-                    display_text += f" ({spec})"
-                display_text += f" - 库存: {item['quantity']}"
+                spec = item.get("spec", "")
+                company = item.get("company", "") or "无公司"
+                display_text = f"{item['name']} ({spec}) [{company}] - 库存: {item['quantity']}"
                 items.append(display_text)
+                item_map[display_text] = item["id"]
 
             item_combobox["values"] = items
             if items:
@@ -1095,22 +1418,15 @@ class InventoryApp:
                 qty = int(qty)
                 if qty <= 0:
                     raise ValueError
+                datetime.strptime(date, "%Y-%m-%d")
+                datetime.strptime(operation_date, "%Y-%m-%d")
             except ValueError:
-                messagebox.showerror("错误", "数量必须是正整数！")
-                submit_btn.config(state="normal")  # 重新启用按钮
+                messagebox.showerror("错误", "数量必须为正整数，日期格式为 YYYY-MM-DD！")
+                submit_btn.config(state="normal")
                 return
 
-            # 获取物品名称和规格
-            parts = selected_item.split(" - ")
-            name_spec = parts[0].split(" (")
-            item_name = name_spec[0].strip()
-            item_spec = name_spec[1].replace(")", "").strip() if len(name_spec) > 1 else ""
-
-            # 查找物品
-            item = next((i for i in self.inventory
-                         if i["name"] == item_name
-                         and i.get("spec", "") == item_spec
-                         and (not selected_company or i.get("company", "") == selected_company)), None)
+            item_id = item_map.get(selected_item)
+            item = next((i for i in self.inventory if i["id"] == item_id), None)
             if not item:
                 messagebox.showerror("错误", "未找到所选物品！")
                 submit_btn.config(state="normal")  # 重新启用按钮
@@ -1121,15 +1437,12 @@ class InventoryApp:
             item["last_updated"] = date
 
             # 记录操作（添加到记录列表开头，确保最新记录在最上面）
-            if self.records:
-                record_id = max(int(record["id"]) for record in self.records) + 1
-            else:
-                record_id = 1
+            record_id = self.next_record_id()
 
             # 将新记录插入到列表开头（确保最新记录在最上面）
             new_record = {
-                "id": str(record_id),  # 保存为字符串以保持一致性
-                "type": "restock",  # 入库类型
+                "id": str(record_id),
+                "type": "restock",
                 "item_id": item["id"],
                 "code": item.get("code", ""),
                 "name": item["name"],
@@ -1146,8 +1459,9 @@ class InventoryApp:
             self.records.insert(0, new_record)
 
             # 保存数据
-            self.save_inventory()
-            self.save_records()
+            if not self.commit_data():
+                submit_btn.config(state="normal") if "submit_btn" in locals() else None
+                return
 
             # 更新UI
             self.update_table()
@@ -1196,10 +1510,7 @@ class InventoryApp:
 
         dialog = tk.Toplevel(self.root)
         dialog.title("物品出库")
-        dialog.geometry("450x950")
-        dialog.resizable(True, True)
-        dialog.transient(self.root)
-        # dialog.grab_set()
+        self.setup_dialog(dialog, 480, 820, resizable=True)
 
         # 设置对话框背景
         dialog.configure(bg="#f0f2f5")
@@ -1260,24 +1571,22 @@ class InventoryApp:
         company_combobox.current(0)
         company_combobox.grid(row=1, column=0, sticky="ew", pady=(0, 15))
 
-        # 当公司选择变化时更新物品列表
+        item_map = {}
+
         def update_items_list(event=None):
             selected_company = company_var.get()
             items = []
+            item_map.clear()
 
             for item in self.inventory:
-                # 如果选择了特定公司，只显示该公司的物品
-                if selected_company != "全部公司" and item.get('company', '') != selected_company:
+                if selected_company != "全部公司" and item.get("company", "") != selected_company:
                     continue
-
-                # 只显示库存大于1的物品
                 if item["quantity"] > 0:
-                    spec = item.get('spec', '')
-                    display_text = f"{item['name']}"
-                    if spec:
-                        display_text += f" ({spec})"
-                    display_text += f" - 库存: {item['quantity']}"
+                    spec = item.get("spec", "")
+                    company = item.get("company", "") or "无公司"
+                    display_text = f"{item['name']} ({spec}) [{company}] - 库存: {item['quantity']}"
                     items.append(display_text)
+                    item_map[display_text] = item["id"]
 
             item_combobox["values"] = items
             if items:
@@ -1390,9 +1699,9 @@ class InventoryApp:
             )
             if file_path:
                 try:
-                    # 验证文件大小（限制为5MB以内）
-                    if os.path.getsize(file_path) > 5 * 1024 * 1024:
-                        messagebox.showerror("错误", "图片文件太大，请选择小于5MB的图片！")
+                    # 允许较大的原图，保存时自动压缩以节省空间。
+                    if os.path.getsize(file_path) > 30 * 1024 * 1024:
+                        messagebox.showerror("错误", "图片文件过大，请选择小于30MB的图片！")
                         return
 
                     # 验证图片格式
@@ -1474,22 +1783,15 @@ class InventoryApp:
                 qty = int(qty)
                 if qty <= 0:
                     raise ValueError
+                datetime.strptime(date, "%Y-%m-%d")
+                datetime.strptime(operation_date, "%Y-%m-%d")
             except ValueError:
-                messagebox.showerror("错误", "数量必须是正整数！")
-                submit_btn.config(state="normal")  # 重新启用按钮
+                messagebox.showerror("错误", "数量必须为正整数，日期格式为 YYYY-MM-DD！")
+                submit_btn.config(state="normal")
                 return
 
-            # 获取物品名称和规格
-            parts = selected_item.split(" - ")
-            name_spec = parts[0].split(" (")
-            item_name = name_spec[0].strip()
-            item_spec = name_spec[1].replace(")", "").strip() if len(name_spec) > 1 else ""
-
-            # 查找物品
-            item = next((i for i in self.inventory
-                         if i["name"] == item_name
-                         and i.get("spec", "") == item_spec
-                         and (selected_company == "全部公司" or i.get("company", "") == selected_company)), None)
+            item_id = item_map.get(selected_item)
+            item = next((i for i in self.inventory if i["id"] == item_id), None)
             if not item:
                 messagebox.showerror("错误", "未找到所选物品！")
                 submit_btn.config(state="normal")  # 重新启用按钮
@@ -1501,69 +1803,42 @@ class InventoryApp:
                 submit_btn.config(state="normal")  # 重新启用按钮
                 return
 
-            # 更新库存
+            # 先保存图片，再修改库存；图片失败时不会影响库存。
+            image_path = ""
+            if hasattr(image_path_var, "full_path") and image_path_var.full_path:
+                try:
+                    image_path = self.store_image(image_path_var.full_path, item)
+                except Exception as exc:
+                    messagebox.showerror("图片保存失败", f"无法保存图片：{exc}")
+                    submit_btn.config(state="normal")
+                    return
+
+            # 图片保存成功后才更新库存和记录。
             item["quantity"] -= qty
             item["last_updated"] = date
-
-            # 记录操作（添加到记录列表开头，确保最新记录在最上面）
-            if self.records:
-                record_id = max(int(record["id"]) for record in self.records) + 1
-            else:
-                record_id = 1
-
-            # 处理图片路径
-            image_path = ""
-            if hasattr(image_path_var, 'full_path') and image_path_var.full_path:
-                # 创建图片保存目录（使用相对路径）
-                img_dir = os.path.join("record_images", datetime.now().strftime("%Y%m"))
-                os.makedirs(img_dir, exist_ok=True)
-
-                # 生成唯一文件名
-                timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                ext = os.path.splitext(image_path_var.full_path)[1].lower()
-
-                # 只允许特定扩展名
-                if ext not in ['.jpg', '.jpeg', '.png', '.bmp']:
-                    messagebox.showerror("错误", "不支持的图片格式！")
-                    submit_btn.config(state="normal")  # 重新启用按钮
-                    return
-
-                # 使用物品名称和规格创建文件名（清理非法字符）
-                safe_name = re.sub(r'[\\/*?:"<>|]', "", f"{item_name}_{item_spec}_{timestamp}{ext}")
-                dest_path = os.path.join(img_dir, safe_name)
-
-                try:
-                    # 复制图片到目标位置
-                    shutil.copyfile(image_path_var.full_path, dest_path)
-                    # 存储相对路径
-                    image_path = os.path.join("record_images", datetime.now().strftime("%Y%m"), safe_name)
-                except Exception as e:
-                    messagebox.showerror("错误", f"无法保存图片: {str(e)}")
-                    submit_btn.config(state="normal")  # 重新启用按钮
-                    return
-
-            # 将新记录插入到列表开头（确保最新记录在最上面）
+            record_id = self.next_record_id()
             new_record = {
-                "id": str(record_id),  # 保存为字符串以保持一致性
-                "type": "update",
+                "id": str(record_id),
+                "type": "outbound",
                 "item_id": item["id"],
-                "code": item.get("code", ""),  # 添加编码信息
+                "code": item.get("code", ""),
                 "name": item["name"],
                 "spec": item.get("spec", ""),
                 "quantity": qty,
-                "company": "",  # 不再记录申请公司
+                "company": item.get("company", ""),
                 "department": dept,
                 "recipient": recipient,
-                "date": date,  # 物品领取时间
-                "operation_date": operation_date,  # 操作时间
+                "date": date,
+                "operation_date": operation_date,
                 "notes": notes,
-                "image_path": image_path  # 添加图片路径
+                "image_path": image_path,
             }
             self.records.insert(0, new_record)
 
             # 保存数据
-            self.save_inventory()
-            self.save_records()
+            if not self.commit_data():
+                submit_btn.config(state="normal") if "submit_btn" in locals() else None
+                return
 
             # 更新UI
             self.update_table()
@@ -1605,174 +1880,152 @@ class InventoryApp:
         canvas.configure(scrollregion=canvas.bbox("all"))
 
     def open_history_dialog(self):
-        """打开操作记录对话框"""
+        """打开操作记录对话框，支持关键词、公司和日期筛选。"""
         dialog = tk.Toplevel(self.root)
         dialog.title("操作记录")
-        dialog.geometry("1200x600")
-        dialog.transient(self.root)
-
-        # 设置对话框背景
+        self.setup_dialog(dialog, 1200, 680, resizable=True)
         dialog.configure(bg="#f0f2f5")
 
-        # 对话框标题
         tk.Label(
-            dialog,
-            text="操作记录",
-            font=self.title_font,
-            bg="#36b9cc",
-            fg="white",
-            padx=15,
-            pady=10
+            dialog, text="操作记录", font=self.title_font, bg="#36b9cc",
+            fg="white", padx=15, pady=10,
         ).pack(fill=tk.X)
 
-        # 标签页
+        filter_frame = tk.Frame(dialog, bg="#f0f2f5")
+        filter_frame.pack(fill=tk.X, padx=10, pady=10)
+        keyword_var = tk.StringVar()
+        company_var = tk.StringVar(value="全部公司")
+        start_var = tk.StringVar()
+        end_var = tk.StringVar()
+
+        tk.Label(filter_frame, text="关键词", bg="#f0f2f5", font=self.label_font).pack(side=tk.LEFT)
+        tk.Entry(filter_frame, textvariable=keyword_var, width=24, font=self.entry_font).pack(side=tk.LEFT, padx=5)
+        tk.Label(filter_frame, text="公司", bg="#f0f2f5", font=self.label_font).pack(side=tk.LEFT, padx=(8, 0))
+        companies = sorted({r.get("company", "") for r in self.records if r.get("company")} |
+                           {i.get("company", "") for i in self.inventory if i.get("company")})
+        company_box = ttk.Combobox(filter_frame, textvariable=company_var, values=["全部公司"] + companies,
+                                   width=16, state="readonly", font=self.entry_font)
+        company_box.pack(side=tk.LEFT, padx=5)
+        tk.Label(filter_frame, text="起始", bg="#f0f2f5", font=self.label_font).pack(side=tk.LEFT, padx=(8, 0))
+        tk.Entry(filter_frame, textvariable=start_var, width=12, font=self.entry_font).pack(side=tk.LEFT, padx=5)
+        tk.Label(filter_frame, text="结束", bg="#f0f2f5", font=self.label_font).pack(side=tk.LEFT)
+        tk.Entry(filter_frame, textvariable=end_var, width=12, font=self.entry_font).pack(side=tk.LEFT, padx=5)
+
         tab_control = ttk.Notebook(dialog)
+        tab_control.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        tabs = {}
+        for key, title in (
+            ("all", "全部记录"), ("add", "新增记录"), ("outbound", "出库记录"),
+            ("restock", "入库记录"), ("change", "变更/删除记录"),
+        ):
+            tab = ttk.Frame(tab_control)
+            tab_control.add(tab, text=title)
+            tabs[key] = tab
 
-        # 全部记录标签页
-        all_tab = ttk.Frame(tab_control)
-        tab_control.add(all_tab, text="全部记录")
+        def filtered_records():
+            keyword = keyword_var.get().strip().lower()
+            company = company_var.get()
+            start = start_var.get().strip()
+            end = end_var.get().strip()
+            result = []
+            for record in self.records:
+                if company != "全部公司" and record.get("company", "") != company:
+                    continue
+                op_date = record.get("operation_date", "")
+                if start and op_date < start:
+                    continue
+                if end and op_date > end:
+                    continue
+                text = " ".join(str(record.get(k, "")) for k in
+                                ("code", "name", "spec", "company", "department", "recipient", "notes")).lower()
+                if keyword and keyword not in text:
+                    continue
+                result.append(record)
+            return result
 
-        # 新增记录标签页
-        add_tab = ttk.Frame(tab_control)
-        tab_control.add(add_tab, text="新增记录")
+        def refresh(*_args):
+            records = filtered_records()
+            self.fill_records_table(tabs["all"], records, "物品时间")
+            self.fill_records_table(tabs["add"], [r for r in records if r["type"] == "add"], "新增时间")
+            self.fill_records_table(tabs["outbound"], [r for r in records if r["type"] == "outbound"], "领取时间")
+            self.fill_records_table(tabs["restock"], [r for r in records if r["type"] == "restock"], "入库时间")
+            self.fill_records_table(tabs["change"], [r for r in records if r["type"] in ("update", "delete")], "变更时间")
 
-        # 变更记录标签页（修改标题为"变更/删除记录"）
-        update_tab = ttk.Frame(tab_control)
-        tab_control.add(update_tab, text="变更/删除记录")
-
-        # 入库记录标签页
-        restock_tab = ttk.Frame(tab_control)
-        tab_control.add(restock_tab, text="入库记录")
-
-        tab_control.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        # 填充全部记录
-        self.fill_records_table(all_tab, self.records, "物品时间")
-
-        # 填充新增记录
-        add_records = [r for r in self.records if r["type"] == "add"]
-        self.fill_records_table(add_tab, add_records, "新增时间")
-
-        # 填充变更记录（包含update和delete类型的记录）
-        update_records = [r for r in self.records if r["type"] in ("update", "delete")]
-        self.fill_records_table(update_tab, update_records, "变更时间")
-
-        # 填充入库记录
-        restock_records = [r for r in self.records if r["type"] == "restock"]
-        self.fill_records_table(restock_tab, restock_records, "入库时间")
+        tk.Button(filter_frame, text="筛选", bg="#1cc88a", fg="white", font=self.button_font,
+                  bd=0, padx=10, command=refresh).pack(side=tk.LEFT, padx=8)
+        tk.Button(filter_frame, text="重置", bg="#6c757d", fg="white", font=self.button_font,
+                  bd=0, padx=10, command=lambda: (keyword_var.set(""), company_var.set("全部公司"),
+                                                   start_var.set(""), end_var.set(""), refresh())).pack(side=tk.LEFT)
+        keyword_var.trace_add("write", lambda *_: refresh())
+        company_var.trace_add("write", lambda *_: refresh())
+        start_var.trace_add("write", lambda *_: refresh())
+        end_var.trace_add("write", lambda *_: refresh())
+        refresh()
 
     def fill_records_table(self, parent, records, item_date_label):
-        """填充记录表格"""
+        """填充记录表格。"""
+        for child in parent.winfo_children():
+            child.destroy()
         if not records:
-            tk.Label(
-                parent,
-                text="没有操作记录",
-                font=self.label_font,
-                fg="#6c757d",
-                pady=50
-            ).pack(fill=tk.BOTH, expand=True)
+            tk.Label(parent, text="没有操作记录", font=self.label_font, fg="#6c757d", pady=50).pack(fill=tk.BOTH, expand=True)
             return
 
-        # 创建带滚动条的表格容器
         container = tk.Frame(parent)
-        container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        # 创建水平和垂直滚动条
+        container.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         tree_frame = tk.Frame(container)
         tree_frame.pack(fill=tk.BOTH, expand=True)
-
-        # 水平滚动条
-        h_scrollbar = ttk.Scrollbar(tree_frame, orient="horizontal")  # 这里修改为ttk
+        h_scrollbar = ttk.Scrollbar(tree_frame, orient="horizontal", command=lambda *args: None)
         h_scrollbar.pack(side="bottom", fill="x")
-
-        # 垂直滚动条
-        v_scrollbar = ttk.Scrollbar(tree_frame)
+        v_scrollbar = ttk.Scrollbar(tree_frame, orient="vertical")
         v_scrollbar.pack(side="right", fill="y")
 
-        # 创建表格
-        columns = (
-            "type", "operation_date", "item_date", "code", "name", "spec", "qty", "dept", "recipient", "notes", "image")
-        tree = ttk.Treeview(
-            tree_frame,
-            columns=columns,
-            show="headings",
-            xscrollcommand=h_scrollbar.set,
-            yscrollcommand=v_scrollbar.set
-        )
+        columns = ("type", "operation_date", "item_date", "code", "name", "spec", "qty",
+                   "company", "dept", "recipient", "notes", "image")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings",
+                            xscrollcommand=h_scrollbar.set, yscrollcommand=v_scrollbar.set)
         tree.pack(fill=tk.BOTH, expand=True)
-
-        # 配置滚动条
         h_scrollbar.config(command=tree.xview)
         v_scrollbar.config(command=tree.yview)
 
-        # 设置列标题
-        tree.heading("type", text="操作类型", anchor=tk.CENTER)
-        tree.heading("operation_date", text="操作时间", anchor=tk.CENTER)
-        tree.heading("item_date", text=item_date_label, anchor=tk.CENTER)
-        tree.heading("code", text="物品编码", anchor=tk.CENTER)
-        tree.heading("name", text="物品名称", anchor=tk.CENTER)
-        tree.heading("spec", text="规格", anchor=tk.CENTER)
-        tree.heading("qty", text="数量", anchor=tk.CENTER)
-        tree.heading("dept", text="领取部门", anchor=tk.CENTER)
-        tree.heading("recipient", text="领取人", anchor=tk.CENTER)
-        tree.heading("notes", text="备注", anchor=tk.CENTER)
-        tree.heading("image", text="图片", anchor=tk.CENTER)
+        headings = {
+            "type": "操作类型", "operation_date": "操作时间", "item_date": item_date_label,
+            "code": "物品编码", "name": "物品名称", "spec": "规格", "qty": "数量",
+            "company": "公司", "dept": "领取部门", "recipient": "领取人",
+            "notes": "备注", "image": "图片",
+        }
+        widths = {
+            "type": 90, "operation_date": 115, "item_date": 115, "code": 110,
+            "name": 160, "spec": 130, "qty": 60, "company": 120, "dept": 100,
+            "recipient": 90, "notes": 180, "image": 70,
+        }
+        for col in columns:
+            tree.heading(col, text=headings[col], anchor=tk.CENTER)
+            tree.column(col, width=widths[col], anchor=tk.CENTER, minwidth=60)
 
-        # 设置列宽
-        tree.column("type", width=100, anchor=tk.CENTER)  # 增加宽度以显示完整操作类型
-        tree.column("operation_date", width=120, anchor=tk.CENTER)
-        tree.column("item_date", width=120, anchor=tk.CENTER)
-        tree.column("code", width=100, anchor=tk.CENTER)
-        tree.column("name", width=150, anchor=tk.CENTER)
-        tree.column("spec", width=100, anchor=tk.CENTER)
-        tree.column("qty", width=60, anchor=tk.CENTER)
-        tree.column("dept", width=100, anchor=tk.CENTER)
-        tree.column("recipient", width=100, anchor=tk.CENTER)
-        tree.column("notes", width=150, anchor=tk.CENTER)
-        tree.column("image", width=80, anchor=tk.CENTER)
-
-        # 填充数据
+        type_names = {"add": "新增", "restock": "入库", "outbound": "出库", "update": "变更", "delete": "删除"}
         for record in records:
-            op_type = "新增" if record["type"] == "add" else "变更" if record["type"] == "update" else "删除" if record[
-                                                                                                                     "type"] == "delete" else "入库"
-            image_text = "有" if record.get("image_path") else "无"
-
             tree.insert("", tk.END, values=(
-                op_type,
-                record["operation_date"],
-                record["date"],
-                record.get("code", "-"),
-                record["name"],
-                record.get("spec", "-"),
-                record["quantity"],
-                record.get("department", "-"),
-                record.get("recipient", "-"),
-                record.get("notes", "-"),
-                image_text
+                type_names.get(record["type"], record["type"]),
+                record.get("operation_date", ""), record.get("date", ""),
+                record.get("code", "-"), record.get("name", ""), record.get("spec", "-"),
+                record.get("quantity", 0), record.get("company", "-"),
+                record.get("department", "-"), record.get("recipient", "-"),
+                record.get("notes", "-"), "有" if record.get("image_path") else "无",
             ), tags=(record.get("image_path", ""),))
 
-        # 绑定双击事件查看图片
         def view_image(event):
             item = tree.identify_row(event.y)
-            if not item:
-                return
-
-            # 获取图片路径
-            tags = tree.item(item, "tags")
-            if tags and tags[0]:  # 第一个tag是图片路径
-                self.show_image(tags[0])
+            if item:
+                tags = tree.item(item, "tags")
+                if tags and tags[0]:
+                    self.show_image(tags[0])
 
         tree.bind("<Double-1>", view_image)
 
-        # 调整列宽以适应内容
-        for col in columns:
-            tree.column(col, width=font.Font().measure(col) + 20)
-
     def show_image(self, image_path):
         """显示图片预览（添加关闭按钮和键盘事件）"""
-        # 如果是相对路径，转换为绝对路径
-        if not os.path.isabs(image_path):
-            image_path = os.path.join(os.getcwd(), image_path)
+        # 相对图片路径统一基于数据目录解析。
+        image_path = self.resolve_image_path(image_path)
 
         if not os.path.exists(image_path):
             messagebox.showerror("错误", "图片文件不存在！")
@@ -1780,8 +2033,7 @@ class InventoryApp:
 
         image_dialog = tk.Toplevel(self.root)
         image_dialog.title("图片预览")
-        image_dialog.geometry("500x550")
-        image_dialog.resizable(True, True)
+        self.setup_dialog(image_dialog, 560, 600, resizable=True)
 
         # # 设置窗口为模态（阻止操作记录窗口的操作）
         # image_dialog.grab_set()
@@ -1854,15 +2106,9 @@ class InventoryApp:
         total_qty = sum(item["quantity"] for item in self.inventory)
         self.total_quantity.config(text=str(total_qty))
 
-        # 更新低库存物品数量 - 只统计状态为"需补货"的物品明细
-        # 修改为统计所有库存数量<2且类别为"月度采购物品"的物品明细
-        low_stock_items = [
-            item for item in self.inventory
-            if item["quantity"] < 2 and item["category"] == "月度采购物品"
-        ]
-        # 统计唯一物品名称+规格的组合数量（避免重复计算相同物品的不同公司）
-        low_stock_unique = set(f"{item['name']}_{item['spec']}" for item in low_stock_items)
-        self.low_stock_items.config(text=str(len(low_stock_unique)))
+        # 恢复统一规则：按数量小于 2 的明细统计。
+        low_stock_items = [item for item in self.inventory if self.item_status(item) == "需补货"]
+        self.low_stock_items.config(text=str(len(low_stock_items)))
 
     def show_item_details(self, event):
         """显示物品明细"""
@@ -1886,9 +2132,7 @@ class InventoryApp:
         """打开物品明细对话框"""
         dialog = tk.Toplevel(self.root)
         dialog.title(f"物品明细: {item_name}")
-        dialog.geometry("900x550")  # 增加高度以容纳按钮
-        dialog.resizable(True, True)
-        dialog.transient(self.root)
+        self.setup_dialog(dialog, 1080, 600, resizable=True)
 
         # 设置对话框背景
         dialog.configure(bg="#f0f2f5")
@@ -1904,35 +2148,34 @@ class InventoryApp:
             pady=10
         ).pack(fill=tk.X)
 
-        # 创建表格 - 添加购买链接列
-        columns = ("code", "spec", "company", "category", "quantity", "last_updated", "status", "purchase_link")
-        tree = ttk.Treeview(dialog, columns=columns, show="headings")
+        # 创建表格 - 显示共享编码下的不同规格、单位与库位。
+        columns = ("code", "spec", "company", "category", "quantity", "unit",
+                   "location", "last_updated", "status", "purchase_link")
+        tree_frame = tk.Frame(dialog)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        h_scroll = ttk.Scrollbar(tree_frame, orient="horizontal")
+        h_scroll.pack(side="bottom", fill="x")
+        v_scroll = ttk.Scrollbar(tree_frame, orient="vertical")
+        v_scroll.pack(side="right", fill="y")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings",
+                            xscrollcommand=h_scroll.set, yscrollcommand=v_scroll.set)
+        tree.pack(fill=tk.BOTH, expand=True)
+        h_scroll.config(command=tree.xview)
+        v_scroll.config(command=tree.yview)
 
-        # 设置列标题
-        tree.heading("code", text="物品编码", anchor=tk.CENTER)
-        tree.heading("spec", text="规格", anchor=tk.CENTER)
-        tree.heading("company", text="申请公司", anchor=tk.CENTER)
-        tree.heading("category", text="物品类别", anchor=tk.CENTER)
-        tree.heading("quantity", text="库存数量", anchor=tk.CENTER)
-        tree.heading("last_updated", text="最近操作日期", anchor=tk.CENTER)
-        tree.heading("status", text="状态", anchor=tk.CENTER)
-        tree.heading("purchase_link", text="购买链接", anchor=tk.CENTER)
-
-        # 设置列宽
-        tree.column("code", width=120, anchor=tk.CENTER)
-        tree.column("spec", width=120, anchor=tk.CENTER)
-        tree.column("company", width=120, anchor=tk.CENTER)
-        tree.column("category", width=120, anchor=tk.CENTER)
-        tree.column("quantity", width=80, anchor=tk.CENTER)
-        tree.column("last_updated", width=120, anchor=tk.CENTER)
-        tree.column("status", width=80, anchor=tk.CENTER)
-        tree.column("purchase_link", width=150, anchor=tk.CENTER)
-
-        # 添加滚动条
-        scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        tree.pack(fill="both", expand=True, padx=10, pady=10)
+        headings = {
+            "code": "物品编码", "spec": "规格", "company": "申请公司", "category": "物品类别",
+            "quantity": "库存数量", "unit": "单位", "location": "库位",
+            "last_updated": "最近操作日期", "status": "状态", "purchase_link": "购买链接",
+        }
+        widths = {
+            "code": 110, "spec": 140, "company": 120, "category": 130, "quantity": 80,
+            "unit": 60, "location": 110, "last_updated": 120,
+            "status": 80, "purchase_link": 180,
+        }
+        for col in columns:
+            tree.heading(col, text=headings[col], anchor=tk.CENTER)
+            tree.column(col, width=widths[col], anchor=tk.CENTER, minwidth=60)
 
         # 按钮框架 - 添加复制购买链接按钮
         btn_frame = tk.Frame(dialog, bg="#f0f2f5")
@@ -1979,10 +2222,9 @@ class InventoryApp:
 
         # 填充数据
         for item in items:
-            status = "需补货" if item["quantity"] < 2 and item["category"] == "月度采购物品" else "库存充足"
+            status = self.item_status(item)
             purchase_link = item.get("purchase_link", "")
-            # 如果购买链接太长，显示简略版本
-            display_link = purchase_link if len(purchase_link) <= 20 else purchase_link[:20] + "..."
+            display_link = purchase_link if len(purchase_link) <= 24 else purchase_link[:24] + "..."
 
             tree.insert("", tk.END, values=(
                 item.get("code", "-"),
@@ -1990,10 +2232,12 @@ class InventoryApp:
                 item.get("company", "-"),
                 item.get("category", "-"),
                 item["quantity"],
+                item.get("unit", "件"),
+                item.get("location", "-"),
                 item.get("last_updated", "-"),
                 status,
-                display_link
-            ), tags=(item["id"],))  # 使用物品ID作为标签
+                display_link,
+            ), tags=(item["id"],))
 
         # 绑定双击事件编辑明细
         tree.bind("<Double-1>", lambda e: self.edit_detail_item(tree, items))
@@ -2051,11 +2295,7 @@ class InventoryApp:
         self.inventory = [item for item in self.inventory if item["id"] != item_id]
 
         # 添加删除记录
-        if self.records:
-            record_id = max(int(record["id"]) for record in self.records) + 1
-            record_id = max(record_id, max(int(item["id"]) for item in self.inventory) + 1) if self.inventory else 1
-        else:
-            record_id = 1
+        record_id = self.next_record_id()
 
         # 查找被删除的物品信息
         deleted_item = next((item for item in items if item["id"] == item_id), None)
@@ -2080,8 +2320,8 @@ class InventoryApp:
             self.records.insert(0, delete_record)
 
         # 保存数据
-        self.save_inventory()
-        self.save_records()
+        if not self.commit_data():
+            return
 
         # 更新UI
         self.update_table()
@@ -2116,9 +2356,7 @@ class InventoryApp:
         """打开编辑明细对话框"""
         dialog = tk.Toplevel(self.root)
         dialog.title("编辑物品明细")
-        dialog.geometry("500x500")
-        dialog.transient(self.root)
-        # dialog.grab_set()
+        self.setup_dialog(dialog, 560, 680, resizable=True)
 
         # 设置对话框背景
         dialog.configure(bg="#f0f2f5")
@@ -2203,43 +2441,50 @@ class InventoryApp:
         purchase_link_entry = tk.Entry(form_frame, textvariable=purchase_link_var, font=self.entry_font, width=30)
         purchase_link_entry.grid(row=5, column=1, sticky="ew", padx=(10, 0), pady=(10, 0))
 
+        tk.Label(form_frame, text="计量单位", bg="#f0f2f5", font=self.label_font).grid(row=6, column=0, sticky="w", pady=(10, 0))
+        unit_var = tk.StringVar(value=item.get("unit", "件"))
+        tk.Entry(form_frame, textvariable=unit_var, font=self.entry_font, width=30).grid(
+            row=6, column=1, sticky="ew", padx=(10, 0), pady=(10, 0))
+
+        tk.Label(form_frame, text="存放位置", bg="#f0f2f5", font=self.label_font).grid(row=7, column=0, sticky="w", pady=(10, 0))
+        location_var = tk.StringVar(value=item.get("location", ""))
+        tk.Entry(form_frame, textvariable=location_var, font=self.entry_font, width=30).grid(
+            row=7, column=1, sticky="ew", padx=(10, 0), pady=(10, 0))
+
         # 按钮
         btn_frame = tk.Frame(form_frame, bg="#f0f2f5")
-        btn_frame.grid(row=5, column=0, columnspan=2, sticky="e", pady=(20, 0))
+        btn_frame.grid(row=8, column=0, columnspan=2, sticky="e", pady=(20, 0))
 
         def submit():
             """提交修改"""
-            # 验证输入
+            # 验证输入；编码允许重复，不做唯一性限制。
             if not spec_var.get().strip():
                 messagebox.showerror("错误", "规格不能为空！")
                 return
-
-            # 获取原始物品编码和新物品编码
+            if not code_var.get().strip():
+                messagebox.showerror("错误", "物品编码不能为空！")
+                return
             old_code = item.get("code", "")
             new_code = code_var.get().strip()
-
-
-            # 更新物品信息
-            item["spec"] = spec_var.get().strip()  # 规格
-            item["company"] = company_var.get().strip()  # 公司
-            item["code"] = code_var.get().strip()
-            item["category"] = category_var.get()  # 更新类别
-            item["purchase_link"] = purchase_link_var.get().strip()  # 更新购买链接
+            item["spec"] = spec_var.get().strip()
+            item["company"] = company_var.get().strip()
+            item["code"] = new_code
+            item["category"] = category_var.get()
+            item["purchase_link"] = purchase_link_var.get().strip()
+            item["unit"] = unit_var.get().strip() or "件"
+            item["location"] = location_var.get().strip()
 
             # 更新相关的操作记录
             for record in self.records:
                 if record.get("code", "") == old_code and record.get("item_id", "") == item["id"]:
                     record["code"] = new_code
 
-            # 记录操作（添加到记录列表开头，确保最新记录在最上面）
-            if self.records:
-                record_id = max(int(record["id"]) for record in self.records) + 1
-            else:
-                record_id = 1
+            # 记录操作
+            record_id = self.next_record_id()
 
             # 将新记录插入到列表开头（确保最新记录在最上面）
             new_record = {
-                "id": str(record_id),  # 保存为字符串以保持一致性
+                "id": str(record_id),
                 "type": "update",
                 "item_id": item["id"],
                 "code": new_code,
@@ -2257,8 +2502,9 @@ class InventoryApp:
             self.records.insert(0, new_record)
 
             # 保存数据
-            self.save_inventory()
-            self.save_records()
+            if not self.commit_data():
+                submit_btn.config(state="normal") if "submit_btn" in locals() else None
+                return
 
             # 更新UI
             self.update_table()
@@ -2295,9 +2541,471 @@ class InventoryApp:
         submit_btn.pack(side=tk.LEFT, padx=5)
 
 
+    def commit_data(self):
+        """保存失败时回滚到磁盘数据，避免界面与文件不一致。"""
+        try:
+            self.save_data()
+            return True
+        except Exception as exc:
+            try:
+                self.load_data()
+                if hasattr(self, "tree"):
+                    self.update_table()
+                    self.update_stats()
+            except Exception:
+                pass
+            messagebox.showerror("保存失败", f"数据保存失败，已恢复为上次保存状态：\n{exc}")
+            return False
+
+    @staticmethod
+    def record_is_outbound(record):
+        if record.get("type") == "outbound":
+            return True
+        # 旧版把出库和编辑都记为 update，通过领料信息识别旧出库记录。
+        return (record.get("type") == "update" and record.get("quantity", 0) > 0 and
+                bool(record.get("department") or record.get("recipient") or record.get("image_path")))
+
+    def open_smart_analysis(self):
+        """打开补货建议、月度趋势和异常提醒。"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("智能库存分析")
+        self.setup_dialog(dialog, 1120, 720, resizable=True)
+        dialog.configure(bg="#f0f2f5")
+        tk.Label(dialog, text="智能库存分析", font=self.title_font, bg="#36b9cc",
+                 fg="white", padx=15, pady=10).pack(fill=tk.X)
+        notebook = ttk.Notebook(dialog)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # 补货建议
+        tab = ttk.Frame(notebook)
+        notebook.add(tab, text="补货建议")
+        info = tk.Label(tab, text="按近 90 天出库速度估算；数量小于 2 标记需补货，建议采购量结合近 30 天消耗。",
+                        font=self.label_font, fg="#6c757d")
+        info.pack(anchor="w", padx=8, pady=8)
+        columns = ("name", "spec", "company", "stock", "unit", "out90", "daily",
+                   "days_left", "suggest", "link")
+        frame = tk.Frame(tab)
+        frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        vscroll = ttk.Scrollbar(frame, orient="vertical")
+        vscroll.pack(side="right", fill="y")
+        hscroll = ttk.Scrollbar(frame, orient="horizontal")
+        hscroll.pack(side="bottom", fill="x")
+        tree = ttk.Treeview(frame, columns=columns, show="headings",
+                            yscrollcommand=vscroll.set, xscrollcommand=hscroll.set)
+        tree.pack(fill=tk.BOTH, expand=True)
+        vscroll.config(command=tree.yview)
+        hscroll.config(command=tree.xview)
+        headings = {
+            "name": "物品名称", "spec": "规格", "company": "公司", "stock": "当前库存",
+            "unit": "单位", "out90": "近90天出库", "daily": "日均消耗",
+            "days_left": "预计可用天数", "suggest": "建议采购", "link": "购买链接",
+        }
+        widths = {"name": 150, "spec": 130, "company": 110, "stock": 80,
+                  "unit": 55, "out90": 90, "daily": 80, "days_left": 100, "suggest": 90, "link": 160}
+        for col in columns:
+            tree.heading(col, text=headings[col], anchor=tk.CENTER)
+            tree.column(col, width=widths[col], anchor=tk.CENTER, minwidth=55)
+
+        cutoff = datetime.now() - timedelta(days=90)
+        outbound_by_item = {}
+        for record in self.records:
+            if not self.record_is_outbound(record):
+                continue
+            op_date = self.date_key(record.get("operation_date"))
+            if op_date < cutoff:
+                continue
+            key = record.get("item_id") or f"{record.get('code')}|{record.get('name')}|{record.get('spec')}"
+            outbound_by_item[key] = outbound_by_item.get(key, 0) + max(0, record.get("quantity", 0))
+
+        suggestions = []
+        for item in self.inventory:
+            key = item["id"] or f"{item.get('code')}|{item.get('name')}|{item.get('spec')}"
+            out90 = outbound_by_item.get(key, 0)
+            daily = out90 / 90.0
+            days_left = item["quantity"] / daily if daily > 0 else None
+            target = max(2, int(daily * 30 + 0.999))
+            suggest = max(0, target - item["quantity"])
+            if suggest > 0 or self.item_status(item) == "需补货" or (days_left is not None and days_left < 30):
+                suggestions.append((item, out90, daily, days_left, suggest))
+        suggestions.sort(key=lambda x: (x[4], x[3] if x[3] is not None else 99999), reverse=True)
+        for item, out90, daily, days_left, suggest in suggestions:
+            tree.insert("", tk.END, values=(
+                item["name"], item.get("spec", ""), item.get("company", ""), item["quantity"],
+                item.get("unit", "件"), out90, f"{daily:.2f}",
+                "—" if days_left is None else f"{days_left:.1f}", suggest,
+                "复制链接" if item.get("purchase_link") else "无",
+            ), tags=(item["id"],))
+        if not suggestions:
+            tree.insert("", tk.END, values=("暂无补货建议", "", "", "", "", "", "", "", "", ""))
+
+        def copy_link(event=None):
+            selected = tree.selection()
+            if not selected:
+                return
+            item_id = tree.item(selected[0], "tags")[0]
+            item = next((i for i in self.inventory if i["id"] == item_id), None)
+            if item and item.get("purchase_link"):
+                self.root.clipboard_clear()
+                self.root.clipboard_append(item["purchase_link"])
+                self.root.update()
+                messagebox.showinfo("已复制", "购买链接已复制到剪贴板")
+        tree.bind("<Double-1>", copy_link)
+
+        # 月度趋势
+        trend_tab = ttk.Frame(notebook)
+        notebook.add(trend_tab, text="近6个月趋势")
+        trend_cols = ("month", "add", "restock", "outbound", "net")
+        trend_tree = ttk.Treeview(trend_tab, columns=trend_cols, show="headings")
+        trend_tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        for col, text, width in (("month", "月份", 140), ("add", "新增", 100), ("restock", "入库", 100),
+                                 ("outbound", "出库", 100), ("net", "净变化", 100)):
+            trend_tree.heading(col, text=text, anchor=tk.CENTER)
+            trend_tree.column(col, width=width, anchor=tk.CENTER)
+        months = []
+        for offset in range(5, -1, -1):
+            d = datetime.now().replace(day=1) - timedelta(days=1)
+            for _ in range(offset):
+                d = d.replace(day=1) - timedelta(days=1)
+            months.append(d.strftime("%Y-%m"))
+        for month in months:
+            add_qty = sum(r.get("quantity", 0) for r in self.records if r.get("type") == "add" and r.get("operation_date", "").startswith(month))
+            restock_qty = sum(r.get("quantity", 0) for r in self.records if r.get("type") == "restock" and r.get("operation_date", "").startswith(month))
+            out_qty = sum(r.get("quantity", 0) for r in self.records if self.record_is_outbound(r) and r.get("operation_date", "").startswith(month))
+            trend_tree.insert("", tk.END, values=(month, add_qty, restock_qty, out_qty, add_qty + restock_qty - out_qty))
+
+        # 异常提醒
+        anomaly_tab = ttk.Frame(notebook)
+        notebook.add(anomaly_tab, text="异常提醒")
+        anomalies = []
+        for record in self.records:
+            if record.get("image_path") and not os.path.exists(self.resolve_image_path(record["image_path"])):
+                anomalies.append(("图片缺失", f"{record.get('name', '')} {record.get('spec', '')} / {record['image_path']}"))
+        for item in self.inventory:
+            if item["quantity"] == 0:
+                anomalies.append(("零库存", f"{item['name']} / {item.get('spec', '')} / {item.get('company', '')}"))
+            if self.date_key(item.get("last_updated")) < datetime.now() - timedelta(days=180):
+                anomalies.append(("长期未变动", f"{item['name']} / {item.get('spec', '')} / 最近操作 {item.get('last_updated', '')}"))
+        if not anomalies:
+            anomalies.append(("正常", "未发现明显异常"))
+        anomaly_tree = ttk.Treeview(anomaly_tab, columns=("type", "detail"), show="headings")
+        anomaly_tree.heading("type", text="类型", anchor=tk.CENTER)
+        anomaly_tree.heading("detail", text="详情", anchor=tk.W)
+        anomaly_tree.column("type", width=140, anchor=tk.CENTER)
+        anomaly_tree.column("detail", width=850, anchor=tk.W)
+        anomaly_tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        for kind, detail in anomalies:
+            anomaly_tree.insert("", tk.END, values=(kind, detail))
+
+    def open_backup_dialog(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("备份与恢复")
+        self.setup_dialog(dialog, 560, 300, resizable=False)
+        dialog.configure(bg="#f0f2f5")
+        tk.Label(dialog, text="备份与恢复", font=self.title_font, bg="#4e73df",
+                 fg="white", padx=15, pady=10).pack(fill=tk.X)
+        body = tk.Frame(dialog, bg="#f0f2f5", padx=20, pady=20)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(body, text="每次保存前会自动备份 CSV；完整备份包含库存、记录和图片。",
+                 font=self.label_font, bg="#f0f2f5", wraplength=500, justify="left").pack(anchor="w", pady=5)
+        tk.Label(body, text=f"备份目录：{self.backup_dir}", font=self.label_font,
+                 bg="#f0f2f5", fg="#6c757d", wraplength=500, justify="left").pack(anchor="w", pady=5)
+        buttons = tk.Frame(body, bg="#f0f2f5")
+        buttons.pack(fill=tk.X, pady=20)
+        tk.Button(buttons, text="立即完整备份", bg="#1cc88a", fg="white", font=self.button_font,
+                  bd=0, padx=12, pady=6, command=self.create_full_backup).pack(side=tk.LEFT, padx=4)
+        tk.Button(buttons, text="恢复备份", bg="#f6c23e", fg="white", font=self.button_font,
+                  bd=0, padx=12, pady=6, command=self.restore_backup).pack(side=tk.LEFT, padx=4)
+        tk.Button(buttons, text="打开备份目录", bg="#6c757d", fg="white", font=self.button_font,
+                  bd=0, padx=12, pady=6, command=lambda: os.startfile(self.backup_dir)).pack(side=tk.LEFT, padx=4)
+
+    @staticmethod
+    def version_tuple(version):
+        parts = re.findall(r"\d+", str(version))[:3]
+        return tuple(int(p) for p in parts) + (0,) * (3 - len(parts))
+
+    def _fetch_manifest(self, url):
+        cache_url = url + ("&" if "?" in url else "?") + f"_t={int(time.time())}"
+        req = Request(cache_url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}"})
+        with urlopen(req, timeout=6) as resp:
+            data = resp.read(256 * 1024)
+        if not data.lstrip().startswith(b"{"):
+            raise ValueError("更新清单格式不正确")
+        info = json.loads(data.decode("utf-8"))
+        for key in ("version", "download_url", "sha256", "size"):
+            if key not in info:
+                raise ValueError(f"更新清单缺少 {key}")
+        return info
+
+    def check_update(self, silent=False):
+        if getattr(self, "_checking_update", False):
+            return
+        self._checking_update = True
+        if hasattr(self, "update_status_var"):
+            self.update_status_var.set("正在检查更新…")
+
+        def worker():
+            results = []
+            errors = []
+            not_configured = 0
+            with ThreadPoolExecutor(max_workers=len(UPDATE_MANIFEST_URLS)) as pool:
+                futures = {pool.submit(self._fetch_manifest, url): url for url in UPDATE_MANIFEST_URLS}
+                for future in as_completed(futures):
+                    url = futures[future]
+                    try:
+                        results.append((future.result(), url))
+                    except HTTPError as exc:
+                        if exc.code == 404:
+                            not_configured += 1
+                        else:
+                            errors.append(f"HTTP {exc.code}")
+                    except Exception as exc:
+                        errors.append(str(exc))
+            if not results:
+                if not_configured == len(UPDATE_MANIFEST_URLS):
+                    self.root.after(0, lambda: self._finish_update_check(
+                        False, None, "", "线上更新清单尚未上传", silent, "not_configured"))
+                else:
+                    self.root.after(0, lambda: self._finish_update_check(
+                        False, None, "", "检查更新失败，请稍后重试", silent, "network"))
+                return
+            results.sort(key=lambda x: self.version_tuple(x[0].get("version")), reverse=True)
+            info, source = results[0]
+            has_new = self.version_tuple(info["version"]) > self.version_tuple(APP_VERSION)
+            self.root.after(0, lambda: self._finish_update_check(has_new, info, source, "", silent, ""))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_update_check(self, has_new, info, source, error, silent, error_kind=""):
+        self._checking_update = False
+        if error:
+            if error_kind == "not_configured":
+                self.update_status_var.set("在线更新暂未配置")
+                if not silent:
+                    messagebox.showinfo(
+                        "检查更新",
+                        "线上更新清单尚未上传，当前软件可以正常使用。\n\n"
+                        "上传 version.json 后，点击“检查更新”即可获取新版本。"
+                    )
+            else:
+                self.update_status_var.set("检查更新失败")
+                if not silent:
+                    messagebox.showwarning("检查更新", f"{error}\n\n请检查网络连接，或稍后手动重试。")
+            return
+        if not has_new:
+            self.update_status_var.set(f"已是最新 | {source}")
+            if not silent:
+                messagebox.showinfo("检查更新", f"当前已是最新版本 v{APP_VERSION}")
+            return
+        self.update_info = info
+        self.update_source = source
+        skipped = self.settings.get("skipped_version")
+        if silent and skipped == info.get("version"):
+            self.update_status_var.set(f"发现 v{info['version']}（已跳过） | {source}")
+            return
+        self.update_status_var.set(f"发现 v{info['version']} | {source}")
+        self.update_message.set(f"发现新版本 v{info['version']}：{info.get('notes', '')}")
+        self.update_banner.pack(fill=tk.X, before=self.stats_frame)
+
+    def skip_update(self, info):
+        if not info:
+            return
+        self.settings["skipped_version"] = info.get("version", "")
+        self.save_settings()
+        self.update_banner.pack_forget()
+        self.update_status_var.set(f"已跳过 v{info.get('version')}")
+
+    def _download_mirrors(self, url):
+        return [
+            url,
+            f"https://ghproxy.net/{url}",
+            f"https://gh-proxy.com/{url}",
+            f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/{GITHUB_BRANCH}/dist/{quote(unquote(os.path.basename(urlparse(url).path)))}",
+        ]
+
+    def _http_get(self, url, headers=None, timeout=20):
+        req = Request(url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}", **(headers or {})})
+        with urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers, resp.read()
+
+    def _probe_download(self, url):
+        last_error = None
+        for mirror in self._download_mirrors(url):
+            try:
+                req = Request(mirror, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}", "Range": "bytes=0-0"})
+                with urlopen(req, timeout=10) as resp:
+                    content_range = resp.headers.get("Content-Range", "")
+                    length = resp.headers.get("Content-Length", "0")
+                    resp.read(1)
+                    if content_range and "/" in content_range:
+                        return int(content_range.split("/")[-1]), True
+                    if resp.status == 200:
+                        return int(length), False
+            except Exception as exc:
+                last_error = exc
+        raise ValueError(f"无法获取更新文件信息：{last_error}")
+
+    def _download_segment(self, url, start, end, part_path, total_size):
+        last_error = None
+        expected = end - start + 1
+        for mirror in self._download_mirrors(url):
+            for _ in range(2):
+                try:
+                    req = Request(mirror, headers={
+                        "User-Agent": f"MiaoShuCangJi/{APP_VERSION}",
+                        "Range": f"bytes={start}-{end}",
+                    })
+                    with urlopen(req, timeout=30) as resp, open(part_path, "wb") as f:
+                        remaining = expected
+                        while remaining > 0:
+                            chunk = resp.read(min(128 * 1024, remaining))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            remaining -= len(chunk)
+                    if os.path.getsize(part_path) == expected:
+                        return
+                    raise IOError("分段长度不一致")
+                except Exception as exc:
+                    last_error = exc
+        raise ValueError(f"分段下载失败：{last_error}")
+
+    def download_update(self, info):
+        url = info["download_url"]
+        total_size, range_ok = self._probe_download(url)
+        expected_size = int(info.get("size") or total_size)
+        if total_size and expected_size and total_size != expected_size:
+            raise ValueError("更新文件大小与清单不一致")
+        fd, temp_path = tempfile.mkstemp(prefix="miaoshucangji_update_", suffix=".exe")
+        os.close(fd)
+        try:
+            if range_ok and total_size > 1024 * 1024:
+                parts = []
+                part_count = 5
+                step = (total_size + part_count - 1) // part_count
+                with ThreadPoolExecutor(max_workers=part_count) as pool:
+                    futures = []
+                    for index in range(part_count):
+                        start = index * step
+                        end = min(total_size - 1, (index + 1) * step - 1)
+                        if start > end:
+                            continue
+                        part = f"{temp_path}.part{index}"
+                        parts.append(part)
+                        futures.append(pool.submit(self._download_segment, url, start, end, part, total_size))
+                    for future in as_completed(futures):
+                        future.result()
+                with open(temp_path, "wb") as out:
+                    for part in parts:
+                        with open(part, "rb") as f:
+                            shutil.copyfileobj(f, out)
+                        os.remove(part)
+            else:
+                last_error = None
+                for mirror in self._download_mirrors(url):
+                    try:
+                        _, _, data = self._http_get(mirror, timeout=120)
+                        with open(temp_path, "wb") as f:
+                            f.write(data)
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                else:
+                    raise ValueError(f"更新文件下载失败：{last_error}")
+
+            if os.path.getsize(temp_path) != expected_size:
+                raise ValueError("更新文件大小校验失败")
+            with open(temp_path, "rb") as f:
+                if f.read(2) != b"MZ":
+                    raise ValueError("更新文件不是有效的 Windows 程序")
+                f.seek(0)
+                sha = hashlib.sha256(f.read()).hexdigest()
+            if sha.lower() != str(info["sha256"]).lower():
+                raise ValueError("更新文件 SHA256 校验失败")
+            return temp_path
+        except Exception:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+
+    def start_update(self):
+        if not self.update_info:
+            messagebox.showinfo("提示", "请先检查更新")
+            return
+        if getattr(self, "_downloading_update", False):
+            return
+        self._downloading_update = True
+        self.update_status_var.set("正在下载更新…")
+        self.update_message.set("正在下载更新，请保持网络连接…")
+        info = self.update_info
+
+        def worker():
+            try:
+                temp_path = self.download_update(info)
+                self.root.after(0, lambda: self._install_update(temp_path, info))
+            except Exception as exc:
+                self.root.after(0, lambda: self._update_failed(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_failed(self, reason):
+        self._downloading_update = False
+        self.update_status_var.set("更新失败")
+        self.update_message.set("更新失败，请点击“立即更新”重试。")
+        messagebox.showerror("更新失败", f"更新失败：{reason}\n\n当前软件和数据未受影响。")
+
+    def _install_update(self, temp_path, info):
+        try:
+            if not getattr(sys, "frozen", False):
+                target = os.path.join(self.app_dir, "喵数仓记_新版.exe")
+                shutil.copy2(temp_path, target)
+                os.remove(temp_path)
+                self._downloading_update = False
+                messagebox.showinfo("更新已下载", f"新版已下载到：\n{target}\n\n源码运行模式不会自动替换程序。")
+                return
+
+            current = os.path.abspath(sys.executable)
+            backup = current + ".bak"
+            if os.path.exists(backup):
+                os.remove(backup)
+            os.rename(current, backup)
+            try:
+                shutil.copy2(temp_path, current)
+                with open(current, "rb") as f:
+                    if f.read(2) != b"MZ":
+                        raise IOError("替换后的程序无效")
+                if os.path.getsize(current) != int(info["size"]):
+                    raise IOError("替换后的程序大小不一致")
+            except Exception:
+                if os.path.exists(current):
+                    os.remove(current)
+                os.rename(backup, current)
+                raise
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            self._downloading_update = False
+            self.update_banner.pack_forget()
+            self.update_status_var.set(f"已更新到 v{info['version']}，等待重启")
+            if messagebox.askyesno("更新完成", f"已更新到 v{info['version']}。\n\n是否立即重启软件？"):
+                self.restart_app()
+            else:
+                messagebox.showinfo("稍后重启", "请在方便时重新打开软件，新版即可生效。")
+        except Exception as exc:
+            self._update_failed(str(exc))
+
+    def restart_app(self):
+        env = os.environ.copy()
+        for key in ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE"):
+            env.pop(key, None)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        subprocess.Popen([os.path.abspath(sys.executable)], env=env)
+        self.root.destroy()
+        threading.Timer(3.0, lambda: os._exit(0)).start()
+
+
 def main():
     # 确保图片目录存在
-    os.makedirs("record_images", exist_ok=True)
+    os.makedirs(os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)), "record_images"), exist_ok=True)
 
     root = tk.Tk()
     try:
