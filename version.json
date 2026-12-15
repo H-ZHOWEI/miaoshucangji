@@ -1,6 +1,6 @@
 {
   "version": "1.2.0",
-  "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaoshucangji/e012d4fd5e33c8fd79da1b68b56be26330cfb560/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe",
+  "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaoshucangji/6c34586ff28a35aeeea102c0d262431780520139/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe",
   "notes": "选中库存物品后可直接入库/出库，多规格时会再让你选一次；双击操作记录图片时预览窗口自动聚焦。",
   "sha256": "DC1E662EE41E5684190BC543D657F254AB8134F8A42A4E4101F87A12E0790E1E",
   "size": 30136341,
