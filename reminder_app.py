@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -199,8 +199,10 @@ class InventoryApp:
             messagebox.showwarning("数据读取提示", "\n".join(warnings))
 
     def item_status(self, item):
-        # 恢复旧版统一规则：只有数量小于 2 才标记为需补货。
-        return "需补货" if item["quantity"] < 2 else "库存充足"
+        # 恢复原始规则：仅"月度采购物品"且数量小于 2 才标记需补货；非月度采购物品不提醒。
+        if item["quantity"] < 2 and item.get("category", "") == "月度采购物品":
+            return "需补货"
+        return "库存充足"
 
     def group_items(self):
         """按物品名称分组；同编码不同规格保留为独立明细。"""
@@ -2108,7 +2110,7 @@ class InventoryApp:
         total_qty = sum(item["quantity"] for item in self.inventory)
         self.total_quantity.config(text=str(total_qty))
 
-        # 恢复统一规则：按数量小于 2 的明细统计。
+        # 与原版一致：只统计"月度采购物品且数量小于 2"的明细。
         low_stock_items = [item for item in self.inventory if self.item_status(item) == "需补货"]
         self.low_stock_items.config(text=str(len(low_stock_items)))
 
@@ -2581,7 +2583,7 @@ class InventoryApp:
         # 补货建议
         tab = ttk.Frame(notebook)
         notebook.add(tab, text="补货建议")
-        info = tk.Label(tab, text="按近 90 天出库速度估算；数量小于 2 标记需补货，建议采购量结合近 30 天消耗。",
+        info = tk.Label(tab, text="按近 90 天出库速度估算；月度采购物品数量小于 2 才标记需补货，建议采购量结合近 30 天消耗。",
                         font=self.label_font, fg="#6c757d")
         info.pack(anchor="w", padx=8, pady=8)
         columns = ("name", "spec", "company", "stock", "unit", "out90", "daily",

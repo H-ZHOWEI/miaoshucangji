@@ -1,9 +1,9 @@
 {
-  "version": "1.1.4",
+  "version": "1.1.5",
   "download_url": "https://api.github.com/repos/H-ZHOWEI/miaoshucangji/contents/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe?ref=main",
-  "notes": "恢复统一低库存规则：数量小于 2 才提示补货；移除单独补货阈值；修复更新检查失败提示；更新下载按最新提交解析直链，避免旧缓存导致版本或文件不一致。",
-  "sha256": "4146DA76EE3EFC648F8A76099880700035C20B9D86CF17433C7BB861FA81F529",
-  "size": 30128763,
+  "notes": "缺货提醒恢复原始规则：仅月度采购物品且数量小于 2 才提示需补货，非月度采购物品不再提醒；同步更新统计、明细状态和智能分析说明。",
+  "sha256": "A3F9C4B29CC9DB7979CCFCDC0BF6DE3F33189BD07583F4F13668679334C69B9D",
+  "size": 30129554,
   "pub_date": "2026-12-15",
   "mandatory": false
 }
