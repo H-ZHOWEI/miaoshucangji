@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -2956,15 +2956,27 @@ class InventoryApp:
         if url in cache:
             return cache[url]
         resolved = url
+        sha = ""
+        # 优先走 GitHub API；限流时回退到 commits Atom feed 获取最新提交 SHA。
         try:
             commit_url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
             with urlopen(Request(commit_url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}"}), timeout=10) as resp:
                 sha = str(json.loads(resp.read().decode("utf-8")).get("sha", ""))
-            if sha:
-                rel_path = unquote(parsed.path).split("/contents/", 1)[1].lstrip("/")
-                resolved = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{sha}/{quote(rel_path)}"
         except Exception:
-            resolved = url
+            sha = ""
+        if not sha:
+            try:
+                feed_url = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/commits/{GITHUB_BRANCH}.atom"
+                with urlopen(Request(feed_url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}"}), timeout=10) as resp:
+                    feed = resp.read().decode("utf-8", "ignore")
+                match = re.search(r"/commit/([0-9a-f]{40})", feed)
+                if match:
+                    sha = match.group(1)
+            except Exception:
+                sha = ""
+        if sha:
+            rel_path = unquote(parsed.path).split("/contents/", 1)[1].lstrip("/")
+            resolved = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{sha}/{quote(rel_path)}"
         cache[url] = resolved
         self._download_url_cache = cache
         return resolved
