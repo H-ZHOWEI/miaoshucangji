@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -2726,7 +2726,11 @@ class InventoryApp:
         return tuple(int(p) for p in parts) + (0,) * (3 - len(parts))
 
     def _fetch_manifest(self, url):
-        cache_url = url + ("&" if "?" in url else "?") + f"_t={int(time.time())}"
+        # API 地址使用固定 ref 参数；只有 GitHub 原始文件地址需要破 CDN 缓存。
+        if urlparse(url).netloc == "api.github.com":
+            cache_url = url
+        else:
+            cache_url = url + ("&" if "?" in url else "?") + f"_t={int(time.time())}"
         req = Request(cache_url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}"})
         with urlopen(req, timeout=6) as resp:
             data = resp.read(256 * 1024)
@@ -2819,16 +2823,47 @@ class InventoryApp:
         self.update_banner.pack_forget()
         self.update_status_var.set(f"已跳过 v{info.get('version')}")
 
+    def _resolve_download_url(self, url):
+        """把 GitHub 内容接口地址解析成最新提交对应的原始文件直链。"""
+        parsed = urlparse(url)
+        if parsed.netloc != "api.github.com" or "/contents/" not in parsed.path:
+            return url
+        cache = getattr(self, "_download_url_cache", {})
+        if url in cache:
+            return cache[url]
+        resolved = url
+        try:
+            commit_url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
+            with urlopen(Request(commit_url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}"}), timeout=10) as resp:
+                sha = str(json.loads(resp.read().decode("utf-8")).get("sha", ""))
+            if sha:
+                rel_path = unquote(parsed.path).split("/contents/", 1)[1].lstrip("/")
+                resolved = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{sha}/{quote(rel_path)}"
+        except Exception:
+            resolved = url
+        cache[url] = resolved
+        self._download_url_cache = cache
+        return resolved
+
     def _download_mirrors(self, url):
+        resolved = self._resolve_download_url(url)
         return [
-            url,
-            f"https://ghproxy.net/{url}",
-            f"https://gh-proxy.com/{url}",
+            resolved,
+            f"https://ghproxy.net/{resolved}",
+            f"https://gh-proxy.com/{resolved}",
             f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/raw/refs/heads/{GITHUB_BRANCH}/dist/{quote(unquote(os.path.basename(urlparse(url).path)))}",
         ]
 
+    @staticmethod
+    def _download_headers(url, extra=None):
+        headers = {"User-Agent": f"MiaoShuCangJi/{APP_VERSION}"}
+        if urlparse(url).netloc == "api.github.com":
+            headers["Accept"] = "application/vnd.github.raw"
+        headers.update(extra or {})
+        return headers
+
     def _http_get(self, url, headers=None, timeout=20):
-        req = Request(url, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}", **(headers or {})})
+        req = Request(url, headers=self._download_headers(url, headers))
         with urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.headers, resp.read()
 
@@ -2836,7 +2871,7 @@ class InventoryApp:
         last_error = None
         for mirror in self._download_mirrors(url):
             try:
-                req = Request(mirror, headers={"User-Agent": f"MiaoShuCangJi/{APP_VERSION}", "Range": "bytes=0-0"})
+                req = Request(mirror, headers=self._download_headers(mirror, {"Range": "bytes=0-0"}))
                 with urlopen(req, timeout=10) as resp:
                     content_range = resp.headers.get("Content-Range", "")
                     length = resp.headers.get("Content-Length", "0")
@@ -2855,10 +2890,8 @@ class InventoryApp:
         for mirror in self._download_mirrors(url):
             for _ in range(2):
                 try:
-                    req = Request(mirror, headers={
-                        "User-Agent": f"MiaoShuCangJi/{APP_VERSION}",
-                        "Range": f"bytes={start}-{end}",
-                    })
+                    req = Request(mirror, headers=self._download_headers(
+                        mirror, {"Range": f"bytes={start}-{end}"}))
                     with urlopen(req, timeout=30) as resp, open(part_path, "wb") as f:
                         remaining = expected
                         while remaining > 0:
