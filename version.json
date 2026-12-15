@@ -1,9 +1,9 @@
 {
-  "version": "1.1.7",
+  "version": "1.1.8",
   "download_url": "https://api.github.com/repos/H-ZHOWEI/miaoshucangji/contents/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe?ref=main",
-  "notes": "点击“低库存物品”卡片打开“需补货物品清单”，只显示需补货物品，支持按公司筛选、关键词搜索和复制购买链接。",
-  "sha256": "BA1AF7A8702E18FE2942C15DAD5A4107AC854FDBF205F4BE2B1C7709163DCB5B",
-  "size": 30130324,
+  "notes": "点击“低库存物品”卡片打开“需补货物品清单”，只显示需补货物品，支持按公司筛选、关键词搜索和复制购买链接；修复更新下载镜像返回非 exe 内容导致下载失败的问题。",
+  "sha256": "85DDB2A77568F35BA2BAF75476E294BCEF126FAE49D0F724402AD532EDC8B620",
+  "size": 30133130,
   "pub_date": "2026-12-15",
   "mandatory": false
 }

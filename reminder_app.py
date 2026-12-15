@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.7"
+APP_VERSION = "1.1.8"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -2991,19 +2991,32 @@ class InventoryApp:
         with urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.headers, resp.read()
 
-    def _probe_download(self, url):
+    def _probe_download(self, url, expected_size=0):
+        """探测镜像，只有返回真正 exe（以 MZ 开头）且大小合理的镜像才采用。"""
         last_error = None
         for mirror in self._download_mirrors(url):
             try:
-                req = Request(mirror, headers=self._download_headers(mirror, {"Range": "bytes=0-0"}))
+                req = Request(mirror, headers=self._download_headers(mirror, {"Range": "bytes=0-1"}))
                 with urlopen(req, timeout=10) as resp:
+                    prefix = resp.read(2)
+                    if prefix[:2] != b"MZ":
+                        last_error = ValueError("镜像返回的不是 exe 文件")
+                        continue
                     content_range = resp.headers.get("Content-Range", "")
-                    length = resp.headers.get("Content-Length", "0")
-                    resp.read(1)
                     if content_range and "/" in content_range:
-                        return int(content_range.split("/")[-1]), True
-                    if resp.status == 200:
-                        return int(length), False
+                        total = int(content_range.split("/")[-1])
+                        if not expected_size or total == int(expected_size):
+                            return total, True
+                        last_error = ValueError("镜像文件大小与清单不一致")
+                        continue
+                    # 无 Range 支持时以 Content-Length 为准（需与清单一致）
+                    try:
+                        length = int(resp.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        length = 0
+                    if not expected_size or length == int(expected_size):
+                        return length, False
+                    last_error = ValueError("镜像文件大小与清单不一致")
             except Exception as exc:
                 last_error = exc
         raise ValueError(f"无法获取更新文件信息：{last_error}")
@@ -3017,11 +3030,15 @@ class InventoryApp:
                     req = Request(mirror, headers=self._download_headers(
                         mirror, {"Range": f"bytes={start}-{end}"}))
                     with urlopen(req, timeout=30) as resp, open(part_path, "wb") as f:
+                        first_chunk = True
                         remaining = expected
                         while remaining > 0:
                             chunk = resp.read(min(128 * 1024, remaining))
                             if not chunk:
                                 break
+                            if first_chunk and start == 0 and not chunk[:2].startswith(b"MZ"):
+                                raise IOError("镜像返回的不是 exe 文件")
+                            first_chunk = False
                             f.write(chunk)
                             remaining -= len(chunk)
                     if os.path.getsize(part_path) == expected:
@@ -3033,8 +3050,8 @@ class InventoryApp:
 
     def download_update(self, info):
         url = info["download_url"]
-        total_size, range_ok = self._probe_download(url)
-        expected_size = int(info.get("size") or total_size)
+        expected_size = int(info.get("size") or 0)
+        total_size, range_ok = self._probe_download(url, expected_size)
         if total_size and expected_size and total_size != expected_size:
             raise ValueError("更新文件大小与清单不一致")
         fd, temp_path = tempfile.mkstemp(prefix="miaoshucangji_update_", suffix=".exe")
