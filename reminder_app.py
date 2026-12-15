@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, font
 
 
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 GITHUB_OWNER = "H-ZHOWEI"
 GITHUB_REPO = "miaoshucangji"
 GITHUB_BRANCH = "main"
@@ -780,39 +780,33 @@ class InventoryApp:
         footer_frame = tk.Frame(self.root, bg="#f0f2f5")
         footer_frame.pack(fill=tk.X, padx=10, pady=(0, 8))
 
+        # 按钮先靠右放置，保证窗口变窄时按钮优先占位，不会被左侧长文本挤出可视区。
+        for text, color, command in (
+            ("检查更新", "#1cc88a", lambda: self.check_update(silent=False)),
+            ("数据目录", "#6c757d", self.open_data_folder),
+            ("备份/恢复", "#4e73df", self.open_backup_dialog),
+            ("智能分析", "#36b9cc", self.open_smart_analysis),
+        ):
+            tk.Button(
+                footer_frame, text=text, bg=color, fg="white",
+                font=self.button_font, bd=0, padx=10, command=command,
+            ).pack(side=tk.RIGHT, padx=3)
+
+        # 左侧状态信息限制宽度并截断，避免长路径或长链接撑破布局、顶掉按钮。
+        version_text = f"v{APP_VERSION}  |  数据目录：{self.data_dir}"
+        if len(version_text) > 46:
+            version_text = version_text[:43] + "..."
         tk.Label(
-            footer_frame,
-            text=f"v{APP_VERSION}  |  数据目录：{self.data_dir}",
-            font=self.label_font,
-            fg="#6c757d",
-            bg="#f0f2f5",
+            footer_frame, text=version_text,
+            font=self.label_font, fg="#6c757d", bg="#f0f2f5", anchor="w",
         ).pack(side=tk.LEFT)
 
         self.update_status_var = tk.StringVar(value="点击检查更新")
         tk.Label(
-            footer_frame,
-            textvariable=self.update_status_var,
-            font=self.label_font,
-            fg="#6c757d",
-            bg="#f0f2f5",
-        ).pack(side=tk.LEFT, padx=12)
-
-        tk.Button(
-            footer_frame, text="智能分析", bg="#36b9cc", fg="white",
-            font=self.button_font, bd=0, padx=10, command=self.open_smart_analysis,
-        ).pack(side=tk.RIGHT, padx=3)
-        tk.Button(
-            footer_frame, text="备份/恢复", bg="#4e73df", fg="white",
-            font=self.button_font, bd=0, padx=10, command=self.open_backup_dialog,
-        ).pack(side=tk.RIGHT, padx=3)
-        tk.Button(
-            footer_frame, text="数据目录", bg="#6c757d", fg="white",
-            font=self.button_font, bd=0, padx=10, command=self.open_data_folder,
-        ).pack(side=tk.RIGHT, padx=3)
-        tk.Button(
-            footer_frame, text="检查更新", bg="#1cc88a", fg="white",
-            font=self.button_font, bd=0, padx=10, command=lambda: self.check_update(silent=False),
-        ).pack(side=tk.RIGHT, padx=3)
+            footer_frame, textvariable=self.update_status_var,
+            font=self.label_font, fg="#6c757d", bg="#f0f2f5",
+            width=18, anchor="w",
+        ).pack(side=tk.LEFT, padx=(12, 0))
 
     def setup_dialog(self, dialog, width, height, resizable=True):
         """居中对话框，并限制在屏幕可见范围内。"""
@@ -2803,7 +2797,7 @@ class InventoryApp:
                     messagebox.showwarning("检查更新", f"{error}\n\n请检查网络连接，或稍后手动重试。")
             return
         if not has_new:
-            self.update_status_var.set(f"已是最新 | {source}")
+            self.update_status_var.set("已是最新版本")
             if not silent:
                 messagebox.showinfo("检查更新", f"当前已是最新版本 v{APP_VERSION}")
             return
@@ -2811,10 +2805,13 @@ class InventoryApp:
         self.update_source = source
         skipped = self.settings.get("skipped_version")
         if silent and skipped == info.get("version"):
-            self.update_status_var.set(f"发现 v{info['version']}（已跳过） | {source}")
+            self.update_status_var.set(f"发现 v{info['version']}（已跳过）")
             return
-        self.update_status_var.set(f"发现 v{info['version']} | {source}")
-        self.update_message.set(f"发现新版本 v{info['version']}：{info.get('notes', '')}")
+        self.update_status_var.set(f"发现新版本 v{info['version']}")
+        notes = str(info.get("notes", ""))
+        if len(notes) > 50:
+            notes = notes[:47] + "..."
+        self.update_message.set(f"发现新版本 v{info['version']}：{notes}")
         self.update_banner.pack(fill=tk.X, before=self.stats_frame)
 
     def skip_update(self, info):

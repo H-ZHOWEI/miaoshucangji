@@ -1,9 +1,9 @@
 {
-  "version": "1.1.5",
+  "version": "1.1.6",
   "download_url": "https://api.github.com/repos/H-ZHOWEI/miaoshucangji/contents/dist/%E5%96%B5%E6%95%B0%E4%BB%93%E8%AE%B0.exe?ref=main",
-  "notes": "缺货提醒恢复原始规则：仅月度采购物品且数量小于 2 才提示需补货，非月度采购物品不再提醒；同步更新统计、明细状态和智能分析说明。",
-  "sha256": "A3F9C4B29CC9DB7979CCFCDC0BF6DE3F33189BD07583F4F13668679334C69B9D",
-  "size": 30129554,
+  "notes": "修复底部状态栏文字过长把右侧按钮挤出窗口的问题：状态栏只显示简短状态、长路径自动截断、按钮优先布局始终可见。",
+  "sha256": "91B8D2E6E03974FB7F2CBB0F6DCC9AA9B03FD804DC878953755850BD21C15FCF",
+  "size": 30128239,
   "pub_date": "2026-12-15",
   "mandatory": false
 }
